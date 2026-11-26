@@ -16442,6 +16442,10 @@ KCD2MP.itemSync = {
     materializeRadius = 70,    -- metres: spawn a pending drop only this near
     watchRadius       = 80,    -- metres: existence checks only trusted this near
     maxTracked        = 32,    -- hard cap on live tracked drops
+    -- KCD2 spawns <Document> items (books, skill books, recipes, formulas, maps, letters) with EntityScript="Book",
+    -- <MissileWeapon> items (bows, crossbows, firearms) with class "MissileWeapon", and torches/lamps with
+    -- "Torch"/"Lamp". All derive from PickableItem and share PickableItem.GetActions/OnUsed.
+    pickableClasses   = { PickableItem = true, Book = true, MissileWeapon = true, Torch = true, Lamp = true },
 }
 KCD2MP.itemSyncRunning  = false
 KCD2MP._itemSyncAliveAt = nil
@@ -16509,19 +16513,57 @@ local function mp_item_adopted_by_other(name, key)
     return false
 end
 
--- Match an unbound "placing" drop against a PickableItem within 3.0 m of d's target spot,
+-- True for pickable world/dropped item entities: PickableItem plus PickableItem-derived classes
+-- (Book for books/recipes/formulas/maps/letters, MissileWeapon for bows/crossbows/firearms, Torch, Lamp),
+-- excluding non-pickable lecterns.
+function KCD2MP_ItemIsPickableClass(e)
+    if not e or not (KCD2MP.itemSync and KCD2MP.itemSync.pickableClasses and KCD2MP.itemSync.pickableClasses[e.class]) then
+        return false
+    end
+    local blocked = false
+    pcall(function()
+        local pr = e.Properties
+        if pr and (pr.bIsDirectlyReadable == true or pr.bNotPickable == true) then blocked = true end
+    end)
+    return not blocked
+end
+
+-- Read (classGuid, amount, health, wuid) from any pickable item entity, falling back to
+-- ItemManager.GetItem(e.item:GetId()) if Properties.sItemClassId is absent on a derived class.
+function KCD2MP_ItemEntityInfo(e)
+    if not KCD2MP_ItemIsPickableClass(e) then return nil, nil, nil, nil end
+    local cls, amt, hp, wuid = nil, nil, nil, nil
+    pcall(function()
+        local pr = e.Properties
+        if pr then
+            cls = pr.sItemClassId
+            amt = pr.nAmount
+            hp  = pr.fHealth
+        end
+        wuid = e.item and e.item:GetId() or nil
+        if (not cls or cls == "") and wuid ~= nil and ItemManager and ItemManager.GetItem then
+            local it = ItemManager.GetItem(wuid)
+            if it and it.class and it.class ~= "" then
+                cls = tostring(it.class)
+                if amt == nil then amt = it.amount end
+                if hp == nil then hp = it.health end
+            end
+        end
+    end)
+    if not cls or cls == "" then return nil, nil, nil, wuid end
+    return tostring(cls), tonumber(amt) or 1, tonumber(hp) or 1, wuid
+end
+
+-- Match an unbound "placing" drop against a pickable entity within 3.0 m of d's target spot,
 -- adopt it immediately, and return (key, d) if matched.
 local function mp_item_bind_placing_entity(e, name)
-    if not e or e.class ~= "PickableItem" then return nil, nil end
+    local cls, _, _, ewuid = KCD2MP_ItemEntityInfo(e)
+    if not cls then return nil, nil end
     pcall(function() if not name then name = e:GetName() end end)
     if not name or name == "" then return nil, nil end
-    local cls, ep, ewuid = nil, nil, nil
-    pcall(function()
-        cls = e.Properties and e.Properties.sItemClassId
-        ep = e:GetWorldPos()
-        ewuid = e.item and e.item:GetId() or nil
-    end)
-    if not cls or cls == "" or not ep then return nil, nil end
+    local ep = nil
+    pcall(function() ep = e:GetWorldPos() end)
+    if not ep then return nil, nil end
     local eidStr = tostring(e.id)
     for key, d in pairs(KCD2MP.itemDrops) do
         if d.state == "placing" and not d.entName and d.cls == cls and name ~= d.anchorName
@@ -16584,7 +16626,7 @@ local function mp_item_detect(pp)
     if counts then KCD2MP._itemInvCounts = counts end
     local ents = System.GetEntitiesInSphere(pp, KCD2MP.itemSync.dropRadius) or {}
     for _, e in ipairs(ents) do
-        if e.class == "PickableItem" then
+        if KCD2MP_ItemIsPickableClass(e) then
             mp_item_bind_placing_entity(e)
             local key = tostring(e.id)
             if not KCD2MP._itemSeen[key] then
@@ -16592,13 +16634,9 @@ local function mp_item_detect(pp)
                 -- prev == nil is the baseline tick (fresh start or post-reload
                 -- resweep): account for everything, emit for nothing.
                 if prev and counts and mp_item_tracked_count() < KCD2MP.itemSync.maxTracked then
-                    local cls, amt, hp, nm
-                    pcall(function()
-                        cls = e.Properties and e.Properties.sItemClassId
-                        amt = (e.Properties and e.Properties.nAmount) or 1
-                        hp  = (e.Properties and e.Properties.fHealth) or 1
-                        nm  = e:GetName()
-                    end)
+                    local cls, amt, hp = KCD2MP_ItemEntityInfo(e)
+                    local nm = nil
+                    pcall(function() nm = e:GetName() end)
                     if cls and nm and nm ~= "" and (prev[cls] or 0) > (counts[cls] or 0) then
                         local ok, ep = pcall(function() return e:GetWorldPos() end)
                         if ok and ep then
@@ -16632,9 +16670,10 @@ function KCD2MP_ItemDropRegistered(dropId, entName)
         if e then
             local p = e:GetWorldPos()
             d.x, d.y, d.z = p.x, p.y, p.z
-            d.cls    = e.Properties and e.Properties.sItemClassId
-            d.amount = (e.Properties and e.Properties.nAmount) or 1
-            d.wuid   = e.item and e.item:GetId() or nil
+            local cls, amt, _, wuid = KCD2MP_ItemEntityInfo(e)
+            d.cls    = cls
+            d.amount = amt or 1
+            d.wuid   = wuid
         end
     end)
     KCD2MP.itemDrops[key] = d
@@ -16753,13 +16792,11 @@ mp_item_finalize = function(key, d, mode)
     pcall(function()
         local ents = System.GetEntitiesInSphere({x = d.x, y = d.y, z = d.z}, 3) or {}
         for _, e in ipairs(ents) do
-            if e.class == "PickableItem"
-               and e.Properties and e.Properties.sItemClassId == d.cls
+            local ecls, _, _, ewuid = KCD2MP_ItemEntityInfo(e)
+            if ecls == d.cls
                and e:GetName() ~= d.anchorName
                and not mp_item_adopted_by_other(e:GetName(), key)
                and not (d.preIds and d.preIds[tostring(e.id)]) then
-                local ewuid = nil
-                pcall(function() ewuid = e.item and e.item:GetId() or nil end)
                 if d.createdWuid == nil or ewuid == nil or tostring(ewuid) == tostring(d.createdWuid) then
                     placed = e
                     break
@@ -17210,12 +17247,10 @@ function W134.isDrop(name)
     return false
 end
 
--- A loose world item: a bound PickableItem that is not a player's drop.
+-- A loose world item: a bound pickable (PickableItem, Book, MissileWeapon, Torch, Lamp) that is not a player's drop.
 function KCD2MP_W134IsWorldItem(e)
-    if not e or e.class ~= "PickableItem" then return false end
-    local cls = nil
-    pcall(function() cls = e.Properties and e.Properties.sItemClassId end)
-    if not cls or cls == "" then return false end
+    local cls = KCD2MP_ItemEntityInfo(e)
+    if not cls then return false end
     if W134.isDrop(W134.name(e)) then return false end
     local npcOnly = false
     pcall(function() npcOnly = e.npcOnly == true end)
@@ -17228,22 +17263,24 @@ function W134.belongsToBody(e)
     return r
 end
 
--- Exact radius search for a bound PickableItem of class cls within tol metres (never a player drop).
+-- Exact radius search for a bound pickable of class cls within tol metres (never a player drop).
 function W134.findItemInRadius(cls, x, y, z, tol, amt)
     local best, bd = nil, tol * tol
     local bestA, bdA = nil, tol * tol   -- WO-177 B1: the nearest one of the SAME amount (two apples side by side are two items; a pile of two is one)
     local ents = {}
     pcall(function() ents = System.GetEntitiesInSphere({ x = x, y = y, z = z }, tol + 0.5) or {} end)
     for _, e in ipairs(ents) do
-        if KCD2MP_W134IsWorldItem(e) and e.Properties.sItemClassId == cls then
-            local p = W134.pos(e)
-            if p then
-                local d = (p.x - x) ^ 2 + (p.y - y) ^ 2 + (p.z - z) ^ 2
-                if d <= bd then best, bd = e, d end
-                if amt and d <= bdA then
-                    local ea = 1
-                    pcall(function() ea = math.max(1, math.floor(tonumber(e.Properties.nAmount) or 1)) end)
-                    if ea == amt then bestA, bdA = e, d end
+        if KCD2MP_W134IsWorldItem(e) then
+            local ecls, eamt = KCD2MP_ItemEntityInfo(e)
+            if ecls == cls then
+                local p = W134.pos(e)
+                if p then
+                    local d = (p.x - x) ^ 2 + (p.y - y) ^ 2 + (p.z - z) ^ 2
+                    if d <= bd then best, bd = e, d end
+                    if amt and d <= bdA then
+                        local ea = math.max(1, math.floor(tonumber(eamt) or 1))
+                        if ea == amt then bestA, bdA = e, d end
+                    end
                 end
             end
         end
@@ -17866,13 +17903,13 @@ function W134.onPickup(self, user, slot, hold, orig)
         end
         local p = W134.pos(self)
         if not p then return false end
+        local cls, rawAmt = KCD2MP_ItemEntityInfo(self)
+        if not cls then return false end
         local tok = W134.tok()
-        local cls = self.Properties.sItemClassId
         w.itemReq[tok] = { name = name, ent = self, hold = hold, cls = cls, x = p.x, y = p.y, z = p.z, at = os.clock(), orig = orig, slot = slot,
                            body = W134.belongsToBody(self) }
         w.stats.itemAsk = w.stats.itemAsk + 1
-        local amt = 1
-        pcall(function() amt = math.max(1, math.floor(tonumber(self.Properties.nAmount) or 1)) end)
+        local amt = math.max(1, math.floor(tonumber(rawAmt) or 1))
         w.itemReq[tok].amt = amt
         KCD2MP_EmitEvent("w134_item", string.format("%s %s %.3f %.3f %.3f %d %d", tok, cls, p.x, p.y, p.z, w.itemReq[tok].body and 1 or 0, amt))
         W134.log(string.format("WO134-ITEM ask tok=%s cls=%s at=(%.2f,%.2f,%.2f) name=%s -- the host decides", tok, cls, p.x, p.y, p.z, tostring(name)))
@@ -17881,7 +17918,8 @@ function W134.onPickup(self, user, slot, hold, orig)
     end
     if KCD2MP_W134HostActive() and KCD2MP_W134IsWorldItem(self) then
         local p = W134.pos(self)
-        local rec = p and { name = W134.name(self), cls = self.Properties.sItemClassId, x = p.x, y = p.y, z = p.z, at = os.clock() }
+        local cls = KCD2MP_ItemEntityInfo(self)
+        local rec = (p and cls) and { name = W134.name(self), cls = cls, x = p.x, y = p.y, z = p.z, at = os.clock() }
         local r = orig(self, user, slot)
         if rec then w.hostVerify[#w.hostVerify + 1] = rec; W134.startLoop() end
         return true, r
@@ -17912,7 +17950,7 @@ end
 W134.DRIFT_NO = { "recipe", "skillbook", "lorebook", "book", "letter", "potion", "brew", "herb", "bowl" }
 W134.DRIFT_YES = { "bow", "sword", "saber", "sabre", "falchion", "cleaver", "axe", "mace", "hammer", "flail", "club", "bludgeon",
                    "dagger", "knife", "shield", "pavise", "halberd", "polearm", "glaive", "spear", "pike", "voulge", "bardiche",
-                   "pistole", "handgonne", "arkebuz", "rifle", "weapon" }
+                   "pistole", "handgonne", "handgun", "hookgun", "arkebuz", "rifle", "weapon" }
 
 function W134.canDrift(e, cls)
     if not e then return false end
@@ -17938,15 +17976,17 @@ function W134.findDriftItem(cls, x, y, z, tol, amt)
     local ents = {}
     pcall(function() ents = System.GetEntitiesInSphere({ x = x, y = y, z = z }, tol + 0.5) or {} end)
     for _, e in ipairs(ents) do
-        if KCD2MP_W134IsWorldItem(e) and e.Properties.sItemClassId == cls and W134.canDrift(e, cls) then
-            local p = W134.pos(e)
-            if p then
-                local d = (p.x - x) ^ 2 + (p.y - y) ^ 2 + (p.z - z) ^ 2
-                if d <= bd then best, bd = e, d end
-                if amt and d <= bdA then
-                    local ea = 1
-                    pcall(function() ea = math.max(1, math.floor(tonumber(e.Properties.nAmount) or 1)) end)
-                    if ea == amt then bestA, bdA = e, d end
+        if KCD2MP_W134IsWorldItem(e) then
+            local ecls, eamt = KCD2MP_ItemEntityInfo(e)
+            if ecls == cls and W134.canDrift(e, cls) then
+                local p = W134.pos(e)
+                if p then
+                    local d = (p.x - x) ^ 2 + (p.y - y) ^ 2 + (p.z - z) ^ 2
+                    if d <= bd then best, bd = e, d end
+                    if amt and d <= bdA then
+                        local ea = math.max(1, math.floor(tonumber(eamt) or 1))
+                        if ea == amt then bestA, bdA = e, d end
+                    end
                 end
             end
         end
@@ -18194,8 +18234,8 @@ function KCD2MP_W134ItemResult(tok, verdict)
                 pcall(function() player.inventory:AddItem(itemWuid) end)
             end
             if W134.playerCount(r.cls) <= beforeCnt then
-                local hp = 1
-                pcall(function() hp = tonumber(r.ent.Properties and r.ent.Properties.fHealth) or 1 end)
+                local _, _, ehp = KCD2MP_ItemEntityInfo(r.ent)
+                local hp = tonumber(ehp) or 1
                 pcall(function() player.inventory:CreateItem(r.cls, hp, r.amt or 1) end)
             end
             if W134.stillInWorld(r.ent, r.name) and r.ent.id ~= nil then
@@ -19988,7 +20028,7 @@ function KCD2MP_W139PickupSteal(item, user)
     if not can then return nil end
     local p = W139.pos(item) or { x = 0, y = 0, z = 0 }
     local cls = nil
-    pcall(function() cls = item.Properties.sItemClassId end)
+    pcall(function() cls = KCD2MP_ItemEntityInfo and select(1, KCD2MP_ItemEntityInfo(item)) or (item.Properties and item.Properties.sItemClassId) end)
     local owner = nil
     pcall(function() owner = W139.ownerName(item.item:GetOwnerId()) end)
     local had = nil

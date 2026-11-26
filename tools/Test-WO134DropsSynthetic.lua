@@ -76,7 +76,10 @@ local function mkInventory()
     inv.CreateItem = function(self, cls, hp, amt) local w = newItem(cls, hp, amt); self.list[#self.list + 1] = w; return true end
     inv.AddItem = function(self, w)
         -- the engine's move: an item going into an inventory leaves the world
-        for n, e in pairs(ENTS) do if e.class == "PickableItem" and e.item and e.item.GetId() == w then ENTS[n] = nil end end
+        for n, e in pairs(ENTS) do
+            if (e.class == "PickableItem" or e.class == "Book" or e.class == "MissileWeapon" or e.class == "Torch" or e.class == "Lamp")
+               and e.item and e.item.GetId() == w then ENTS[n] = nil end
+        end
         self.list[#self.list + 1] = w
     end
     inv.DeleteItem = function(self, w, n)
@@ -520,6 +523,128 @@ for _, cfgName in ipairs({ "solo", "joiner", "host" }) do
         check(C .. "D7d losing claim on deferred drop preserves player's unrelated items",
               dp4.state == "resolved" and player.inventory:GetCountOfClass(BANDAGE) == 2,
               "state=" .. tostring(dp4.state) .. " bandages=" .. tostring(player.inventory:GetCountOfClass(BANDAGE)))
+    end
+
+    -- ---- D8: dropped Books / Recipes / Formulas / Torches (EntityScript="Book"/"Torch") ----
+    freshWorld(); CONFIGS[cfgName]()
+    do
+        local RECIPE = "0531cc2d-29c2-42e6-a706-013e464de93f"
+        local SKILLBOOK = "00cbcdca-e6ee-4fe6-bf87-2acd9f2b21aa"
+        local CROSSBOW = "7673efc2-0566-4dde-9e18-f96c7790ce2e"
+        local TORCH = "22222222-2222-4222-8222-222222222222"
+
+        -- D8a: local player drops a recipe/book (e.class == "Book" with Properties.sItemClassId)
+        player.inventory:CreateItem(RECIPE, 1.0, 1)
+        tick() -- baseline counts
+        local rw = player.inventory.list[1]
+        player.inventory:RemoveItem(rw)
+        local recEnt = mkPickable("recipe_perfumeShortStrong000101", RECIPE, 1, 1.0, 101, 100, 10, rw)
+        recEnt.class = "Book"
+        recEnt.Properties.bIsDirectlyReadable = false
+        LOG = {}
+        tick()
+        local dropEv = events("item_drop")[1]
+        check(C .. "D8a local dropped Book/recipe emits item_drop",
+              dropEv ~= nil and dropEv:find(RECIPE, 1, true) == 1, tostring(dropEv))
+
+        -- D8b: local player drops a skillbook whose Book entity omits Properties.sItemClassId (item:GetId fallback)
+        player.inventory:CreateItem(SKILLBOOK, 1.0, 1)
+        tick() -- baseline counts
+        local sw = player.inventory.list[#player.inventory.list]
+        player.inventory:RemoveItem(sw)
+        local sbEnt = mkPickable("skillbook_swords_lvl1_kcd2000102", nil, nil, nil, 101.5, 100, 10, sw)
+        sbEnt.class = "Book"
+        sbEnt.Properties = { bIsDirectlyReadable = false }
+        LOG = {}
+        tick()
+        local dropEv2 = events("item_drop")[1]
+        check(C .. "D8b local dropped Book without Properties.sItemClassId falls back to ItemManager.GetItem",
+              dropEv2 ~= nil and dropEv2:find(SKILLBOOK, 1, true) == 1, tostring(dropEv2))
+
+        -- D8c: directly readable lectern Book (bIsDirectlyReadable=true) is ignored
+        player.inventory:CreateItem(SKILLBOOK, 1.0, 1)
+        tick()
+        local lw = player.inventory.list[#player.inventory.list]
+        player.inventory:RemoveItem(lw)
+        local lectern = mkPickable("lectern_book000103", SKILLBOOK, 1, 1.0, 102, 100, 10, lw)
+        lectern.class = "Book"
+        lectern.Properties.bIsDirectlyReadable = true
+        LOG = {}
+        tick()
+        check(C .. "D8c directly-readable lectern Book is never emitted as a drop",
+              #events("item_drop") == 0, tostring(events("item_drop")[1]))
+
+        -- D8d: peer's dropped Book and Torch materialize through ghost.human:PlaceItem and can be picked up & claimed
+        local gh = KCD2MP.ghosts["7"].entity
+        gh.human.PlaceItem = function(self, w, anchorId, _)
+            local a = nil
+            for _, e in pairs(ENTS) do if e.id == anchorId then a = e end end
+            if not a then error("no anchor") end
+            gh.inventory:RemoveItem(w)
+            local it = ITEMS[w]
+            local p = a:GetWorldPos()
+            local pe = mkPickable("placed_doc_" .. tostring(ENTNUM + 1), it.class, it.amount, it.health, p.x, p.y, p.z, w)
+            ENTNUM = ENTNUM + 1
+            if it.class == RECIPE then
+                pe.class = "Book"
+                pe.Properties.bIsDirectlyReadable = false
+            elseif it.class == CROSSBOW then
+                pe.class = "MissileWeapon"
+            elseif it.class == TORCH then
+                pe.class = "Torch"
+            end
+        end
+        KCD2MP_ItemDropAdd("3000000081", RECIPE, 1, 1.0, 102.5, 100, 10, "7")
+        LOG = {}
+        tick()
+        local dpBook = KCD2MP.itemDrops["3000000081"]
+        local bookEnt = dpBook and dpBook.entName and ENTS[dpBook.entName]
+        check(C .. "D8d peer Book drop materializes to ground as Book entity",
+              dpBook and dpBook.state == "ground" and bookEnt ~= nil and bookEnt.class == "Book",
+              tostring(dpBook and dpBook.state) .. " cls=" .. tostring(bookEnt and bookEnt.class))
+        LOG = {}
+        PickableItem.OnUsed(bookEnt, player)
+        tick()
+        check(C .. "D8d picking up peer Book drop emits item_claim and no WO-134 world-item request",
+              dpBook.state == "claimed_local" and events("item_claim")[1] == "3000000081" and #events("w134_item") == 0,
+              "state=" .. tostring(dpBook.state) .. " claim=" .. tostring(events("item_claim")[1]))
+        KCD2MP_ItemDropClaimed("3000000081", "1", true)
+        check(C .. "D8d confirmed peer Book claim resolves and keeps book in inventory",
+              dpBook.state == "resolved" and player.inventory:GetCountOfClass(RECIPE) == 1)
+
+        KCD2MP_ItemDropAdd("3000000082", TORCH, 1, 1.0, 103.0, 100, 10, "7")
+        tick()
+        local dpTorch = KCD2MP.itemDrops["3000000082"]
+        local torchEnt = dpTorch and dpTorch.entName and ENTS[dpTorch.entName]
+        check(C .. "D8e peer Torch drop materializes to ground as Torch entity",
+              dpTorch and dpTorch.state == "ground" and torchEnt ~= nil and torchEnt.class == "Torch",
+              tostring(dpTorch and dpTorch.state) .. " cls=" .. tostring(torchEnt and torchEnt.class))
+
+        -- D8f: local & peer MissileWeapon (bow/crossbow) drop detection, materialization, and pickup claim
+        player.inventory:CreateItem(CROSSBOW, 1.0, 1)
+        tick()
+        local xw = player.inventory.list[#player.inventory.list]
+        player.inventory:RemoveItem(xw)
+        local xEnt = mkPickable("crossbowLightCheap01000104", CROSSBOW, 1, 1.0, 102.2, 100, 10, xw)
+        xEnt.class = "MissileWeapon"
+        LOG = {}
+        tick()
+        local dropEvX = events("item_drop")[1]
+        check(C .. "D8f local dropped MissileWeapon (bow/crossbow) emits item_drop",
+              dropEvX ~= nil and dropEvX:find(CROSSBOW, 1, true) == 1, tostring(dropEvX))
+        KCD2MP_ItemDropAdd("3000000083", CROSSBOW, 1, 1.0, 103.5, 100, 10, "7")
+        LOG = {}
+        tick()
+        local dpXbow = KCD2MP.itemDrops["3000000083"]
+        local xbowEnt = dpXbow and dpXbow.entName and ENTS[dpXbow.entName]
+        check(C .. "D8f peer MissileWeapon drop materializes to ground as MissileWeapon entity",
+              dpXbow and dpXbow.state == "ground" and xbowEnt ~= nil and xbowEnt.class == "MissileWeapon",
+              tostring(dpXbow and dpXbow.state) .. " cls=" .. tostring(xbowEnt and xbowEnt.class))
+        LOG = {}
+        PickableItem.OnUsed(xbowEnt, player)
+        tick()
+        check(C .. "D8f picking up peer MissileWeapon drop emits item_claim without WO-134 collision",
+              dpXbow.state == "claimed_local" and events("item_claim")[1] == "3000000083" and #events("w134_item") == 0)
     end
 end
 

@@ -68,7 +68,10 @@ local function mkInventory()
     inv.CreateItem = function(self, cls, hp, amt) local w = newItem(cls, hp, amt); self.list[#self.list + 1] = w; return true end
     inv.AddItem = function(self, w)
         -- the engine's move: an item going into an inventory leaves the world
-        for n, e in pairs(ENTS) do if e.class == "PickableItem" and e.item and e.item.GetId() == w then ENTS[n] = nil end end
+        for n, e in pairs(ENTS) do
+            if (e.class == "PickableItem" or e.class == "Book" or e.class == "MissileWeapon" or e.class == "Torch" or e.class == "Lamp")
+               and e.item and e.item.GetId() == w then ENTS[n] = nil end
+        end
         self.list[#self.list + 1] = w
     end
     inv.DeleteItem = function(self, w, n)
@@ -598,6 +601,29 @@ check("X5 before loading older save, future pickup returns mine", string.find(ev
 KCD2MP_W134HostTombstones({}, true)   -- Host loaded an older save with 0 tombstones
 check("X5 KCD2MP_W134HostTombstones({}, true) clears goneWorldItems, hostTaken, and hostVerify",
     #KCD2MP.w134.goneWorldItems == 0 and #KCD2MP.w134.hostTaken == 0 and #KCD2MP.w134.hostVerify == 0)
+
+-- X6: loose world Books (bIsDirectlyReadable=false) sync via WO-134 while lectern Books (bIsDirectlyReadable=true) are excluded
+world(); asJoiner()
+local RECIPE_W = "0531cc2d-29c2-42e6-a706-013e464de93f"
+local tableBook = mkPickable("world_recipe0001", RECIPE_W, 1, 1, 101.5, 100, 10, newItem(RECIPE_W, 1, 1))
+tableBook.class = "Book"
+tableBook.Properties.bIsDirectlyReadable = false
+local lecternBook = mkPickable("world_lectern0002", RECIPE_W, 1, 1, 102.0, 100, 10, newItem(RECIPE_W, 1, 1))
+lecternBook.class = "Book"
+lecternBook.Properties.bIsDirectlyReadable = true
+check("X6 loose pickable world Book is recognized by KCD2MP_W134IsWorldItem while directly-readable lectern Book is excluded",
+    KCD2MP_W134IsWorldItem(tableBook) == true and KCD2MP_W134IsWorldItem(lecternBook) == false)
+LOG = {}
+PickableItem.OnUsed(tableBook, player)
+check("X6 joiner pickup of loose world Book asks host via w134_item",
+    events("w134_item")[1] ~= nil and string.find(events("w134_item")[1], RECIPE_W, 1, true) ~= nil,
+    tostring(events("w134_item")[1]))
+
+local XBOW_W = "7673efc2-0566-4dde-9e18-f96c7790ce2e"
+local worldXbow = mkPickable("world_crossbow0003", XBOW_W, 1, 1, 102.5, 100, 10, newItem(XBOW_W, 1, 1))
+worldXbow.class = "MissileWeapon"
+check("X6 loose world MissileWeapon (bow/crossbow) is recognized by KCD2MP_W134IsWorldItem",
+    KCD2MP_W134IsWorldItem(worldXbow) == true)
 mkPickable("egg_stream_reloaded", EGG, 1, 1, 101.0, 100.0, 10.0, newItem(EGG, 1, 1))
 LOG = {}
 KCD2MP_W134HostItem(1, 94, EGG, 450.0, 450.0, 10.0, 0, 1)
