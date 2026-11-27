@@ -526,6 +526,7 @@ public partial class GameBridge
 
             // ---- Phase 2: splice + check + verify, in memory
             _questClasses ??= WhsSave.QuestClasses(tables);
+            WhsSave.EnsureAlchemyRecipeMapsLoaded(tables);
             var ts = DateTime.UtcNow;
             WhsSave.SpliceResult res;
             List<string> fails;

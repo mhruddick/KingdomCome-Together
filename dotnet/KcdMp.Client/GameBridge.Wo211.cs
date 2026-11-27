@@ -200,6 +200,7 @@ public partial class GameBridge
             string? tables = TablesPakPath();
             if (parts is null || tables is null) { Console.WriteLine($"WO211-HOME no splice: {(parts is null ? "no snapshot of this world" : "no Tables.pak")} -- the own save as it is"); Interlocked.Increment(ref _w211HomeSpliceFails); return null; }
             _questClasses ??= WhsSave.QuestClasses(tables);
+            WhsSave.EnsureAlchemyRecipeMapsLoaded(tables);
             byte[] ownBytes = WhsSave.ReadShared(own.FullPath);
             var res = WhsSave.SpliceParts(ownBytes, parts, _questClasses, WhsSave.QuestItemMode.Host);
             var fails = WhsSave.CheckParts(ownBytes, parts, res.File, _questClasses, WhsSave.QuestItemMode.Host);
