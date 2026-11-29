@@ -331,6 +331,13 @@ do
     horse.GetWorldPos = function() return { x = 0, y = 0, z = 0 } end
     ok, why = KCD2MP_W160MountReady(ghost, horse)
     check("M7: a horse not streamed in (the origin) is not ready", ok == false and why == "horse-not-streamed-in", why)
+    horse.GetWorldPos = function() return { x = 12, y = 10, z = 0 } end
+    horse.GetPhysicalStats = function() return nil end
+    ok, why = KCD2MP_W160MountReady(ghost, horse)
+    check("M7b: a dormant horse with no physics (GetPhysicalStats() == nil) is not ready", ok == false and why == "horse-no-physics", why)
+    horse.GetPhysicalStats = function() return { mass = 500 } end
+    ok, why = KCD2MP_W160MountReady(ghost, horse)
+    check("M7c: a horse with live physics (mass > 0) passes mount readiness", ok == true and why == nil, why)
     check("M8: the stats count it", KCD2MP.w160.mountStats.ready >= 2 and KCD2MP.w160.mountStats.refused == 1 and KCD2MP.w160.mountStats.waited == 1)
     noErrs("M")
 end
@@ -749,10 +756,69 @@ do
         and realHerring.eqItems["item:" .. caparison] == true
         and removedIds[standInId] == true)
 
+    -- W4: Dormant random-encounter horse (dummyWanderer_horse_4 parked 2800 m away with GetPhysicalStats() == nil)
+    -- must NEVER be teleported by whistle, NEVER adopted by HorseAdopt/SetGhostHorse, and NEVER ForceMount'd!
+    hostPos = { x = 0, y = 0, z = 0 }
+    local dw4 = mkHorse("dummyWanderer_horse_4", 904, 2800, 0, 10)
+    local dw4HasPhys = false
+    dw4.GetPhysicalStats = function() return dw4HasPhys and { mass = 500 } or nil end
+    local forceMountTargets = {}
+    KCD2MP.ghosts["5"] = {
+        entity = {
+            id = 805,
+            GetWorldPos = function() return { x = 10, y = 10, z = 5 } end,
+            GetWorldAngles = function() return { x = 0, y = 0, z = 0 } end,
+            human = {
+                ForceMount = function(_, targetId) forceMountTargets[#forceMountTargets + 1] = targetId end,
+                ForceDismount = function() end,
+                IsMounted = function() return false end,
+            },
+        },
+        istate = { isRiding = false, spawnedAtClock = -100, tx = 10, ty = 10, tz = 5, tr = 0 },
+    }
+    KCD2MP_W160PeerHorse(5, "dummyWanderer_horse_4", caparison)
+    check("W4a: whistle for dormant dummyWanderer_horse_4 uses NO_SAVE stand-in and leaves dormant world horse untouched",
+        KCD2MP_W160Whistle(5) == true
+        and dw4.px == 2800
+        and KCD2MP.w160.peerProxies["5"] ~= nil
+        and KCD2MP.w160.peerProxies["5"].entity.eqItems["item:" .. caparison] == true
+        and KCD2MP.w160.pendingFetch["5"] ~= nil)
+    local dwStandInId = KCD2MP.w160.peerProxies["5"].entityId
+    KCD2MP_M3HostTick()
+    check("W4b: M3HostTick does NOT fulfill pendingFetch or delete stand-in while dummyWanderer_horse_4 remains dormant/no-physics",
+        dw4.px == 2800
+        and KCD2MP.w160.peerProxies["5"] ~= nil
+        and removedIds[dwStandInId] == nil
+        and KCD2MP.w160.pendingFetch["5"] ~= nil)
+    -- Even if dormant dummyWanderer_horse_4 happens to sit 5 m from the avatar, HorseAdopt / SetGhostHorse refuses it!
+    dw4.px, dw4.py, dw4.pz = 15, 10, 5
+    KCD2MP.ghosts["5"].istate.isRiding = true
+    KCD2MP.ghostHorseName["5"] = "dummyWanderer_horse_4"
+    local mountedEnt = KCD2MP_SpawnHorse("5", 10, 10, 5, 0)
+    check("W4c: HorseAdopt refuses dormant dummyWanderer_horse_4 even within 5 m and mounts safe peer proxy instead",
+        mountedEnt ~= nil and mountedEnt ~= dw4
+        and mountedEnt:GetName() == "kcd2mp_peerhorse_5"
+        and KCD2MP.horseGhosts["5"] ~= nil and KCD2MP.horseGhosts["5"].isWorldHorse ~= true)
+    KCD2MP_SetGhostHorse("5", "dummyWanderer_horse_4")
+    check("W4d: SetGhostHorse does NOT swap safe proxy to dormant dummyWanderer_horse_4",
+        KCD2MP.horseGhosts["5"] ~= nil and KCD2MP.horseGhosts["5"].isWorldHorse ~= true)
+    -- Belt-and-suspenders: if an already-adopted world horse loses physics before the 400 ms MountNPCOnHorse timer, swap to proxy and never ForceMount dw4!
+    KCD2MP.horseGhosts["5"] = { entity = dw4, entityId = dw4.id, isWorldHorse = true, worldName = "dummyWanderer_horse_4" }
+    forceMountTargets = {}
+    KCD2MP_MountNPCOnHorse("5")
+    check("W4e: MountNPCOnHorse swaps a world horse that lost physics to proxy and never calls ForceMount on dormant dw4",
+        #forceMountTargets == 0
+        and KCD2MP.horseGhosts["5"] ~= nil
+        and KCD2MP.horseGhosts["5"].entity ~= dw4
+        and KCD2MP.horseGhosts["5"].isWorldHorse ~= true)
+    KCD2MP.ghosts["5"].istate.isRiding = false
+    KCD2MP_RemoveHorse("5")
+
     -- Cleanup
     KCD2MP_M3ReleaseAllPeerHorses("test-cleanup")
-    for _, n in ipairs({ "tsem_horseForSale_2", "nebakovPruzkum_herynk", "kcd2mp_peerhorse_4" }) do ENTS[n] = nil end
-    KCD2MP.ghosts["3"] = nil; KCD2MP.ghosts["4"] = nil
+    for _, n in ipairs({ "tsem_horseForSale_2", "nebakovPruzkum_herynk", "dummyWanderer_horse_4", "kcd2mp_peerhorse_4", "kcd2mp_peerhorse_5" }) do ENTS[n] = nil end
+    KCD2MP.ghosts["3"] = nil; KCD2MP.ghosts["4"] = nil; KCD2MP.ghosts["5"] = nil
+    KCD2MP.ghostHorseName["5"] = nil
     player.GetWorldPos = origPlayerPos
     System.GetEntity = origGetEnt
     System.SpawnEntity = origSpawn

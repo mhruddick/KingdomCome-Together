@@ -11287,6 +11287,25 @@ end
 -- WO-38 Phase 5. Called by the agent from a HorseInfoDown (0x2B): the
 -- authored name of the horse that player is riding, "" for dismounted or
 -- unknown. Stored for the next mount; if that ghost is ALREADY riding a
+-- True when a world Horse entity is alive, not hidden, and has live physics.
+-- Dormant random-encounter pool horses (e.g. dummyWanderer_horse_1..10 parked off-map)
+-- have no physics (GetPhysicalStats() == nil / no mass) even after SetWorldPos nearby,
+-- and crash EntityModule C_RiderSync (NULL deref) inside human:ForceMount(horse.id).
+function KCD2MP_HorseHasLivePhysics(e)
+    if not e or tostring(e.class or "") ~= "Horse" then return false end
+    local hidden, dead = false, false
+    pcall(function() if type(e.IsHidden) == "function" then hidden = e:IsHidden() == true end end)
+    if hidden then return false end
+    pcall(function() if e.actor and type(e.actor.IsDead) == "function" then dead = e.actor:IsDead() == true end end)
+    if dead then return false end
+    if type(e.GetPhysicalStats) == "function" then
+        local ph = nil
+        pcall(function() ph = e:GetPhysicalStats() end)
+        if not (ph and ph.mass and ph.mass > 0) then return false end
+    end
+    return true
+end
+
 -- spawned proxy and the named world horse exists here, the proxy is swapped
 -- out for the real horse -- the identity packet and the riding flag race on
 -- two different channels, so late arrival is the normal case, not an error.
@@ -11311,7 +11330,7 @@ function KCD2MP_SetGhostHorse(id, name)
            and not (KCD2MP_M3IsHostOwnHorse and KCD2MP_M3IsHostOwnHorse(name)) then
             local world = nil
             pcall(function() world = System.GetEntityByName(name) end)
-            if world and tostring(world.class or "") == "Horse" then
+            if world and KCD2MP_HorseHasLivePhysics(world) then
                 local wpos = nil
                 pcall(function() wpos = world:GetWorldPos() end)
                 if wpos then
@@ -11397,16 +11416,23 @@ function KCD2MP_SpawnHorse(id, x, y, z, rotZ)
         -- its first execution. Adopt only a horse that is actually standing
         -- near the ghost; anything else gets the proven proxy.
         if world and tostring(world.class or "") == "Horse" then
-            local wpos = nil
-            pcall(function() wpos = world:GetWorldPos() end)
-            local dx = (wpos and wpos.x or 1e9) - x
-            local dy = (wpos and wpos.y or 1e9) - y
-            local distSq = dx * dx + dy * dy
-            if not wpos or distSq > (60 * 60) then
+            if not KCD2MP_HorseHasLivePhysics(world) then
                 mp_log(string.format(
-                    "HorseAdopt: '%s' exists but is %s m away from the ghost -- proxy instead (WO-58 freeze guard) id=%s",
-                    wantName, wpos and string.format("%.0f", math.sqrt(distSq)) or "?", id))
+                    "HorseAdopt: '%s' is dormant/no-physics -- proxy instead (C_RiderSync crash guard) id=%s",
+                    wantName, id))
                 world = nil
+            else
+                local wpos = nil
+                pcall(function() wpos = world:GetWorldPos() end)
+                local dx = (wpos and wpos.x or 1e9) - x
+                local dy = (wpos and wpos.y or 1e9) - y
+                local distSq = dx * dx + dy * dy
+                if not wpos or distSq > (60 * 60) then
+                    mp_log(string.format(
+                        "HorseAdopt: '%s' exists but is %s m away from the ghost -- proxy instead (WO-58 freeze guard) id=%s",
+                        wantName, wpos and string.format("%.0f", math.sqrt(distSq)) or "?", id))
+                    world = nil
+                end
             end
         end
         if world and tostring(world.class or "") == "Horse" then
@@ -11504,6 +11530,13 @@ function KCD2MP_MountNPCOnHorse(id)
     if horseData.isWorldHorse and horseData.worldName
        and KCD2MP._mountedHorseName == horseData.worldName then
         mp_log("MountNPCOnHorse: '" .. horseData.worldName .. "' now occupied by the LOCAL player -- swapping to proxy id=" .. id)
+        KCD2MP.horseGhosts[id] = nil
+        local wp = ghost.istate
+        KCD2MP_SpawnHorse(id, wp and wp.tx or 0, wp and wp.ty or 0, wp and wp.tz or 0, wp and wp.tr or 0)
+        return
+    end
+    if horseData.isWorldHorse and horseData.worldName and not KCD2MP_HorseHasLivePhysics(horse) then
+        mp_log("MountNPCOnHorse: '" .. horseData.worldName .. "' has no live physics (dormant) -- swapping to proxy id=" .. id)
         KCD2MP.horseGhosts[id] = nil
         local wp = ghost.istate
         KCD2MP_SpawnHorse(id, wp and wp.tx or 0, wp and wp.ty or 0, wp and wp.tz or 0, wp and wp.tr or 0)
@@ -22256,6 +22289,11 @@ function KCD2MP_W160MountReady(ghost, horse)
     local inactive = false
     pcall(function() if horse.IsActive then inactive = horse:IsActive() == false end end)
     if inactive then return false, "horse-inactive" end
+    if type(horse.GetPhysicalStats) == "function" then
+        local ph = nil
+        pcall(function() ph = horse:GetPhysicalStats() end)
+        if not (ph and ph.mass and ph.mass > 0) then return false, "horse-no-physics" end
+    end
     local human = nil
     pcall(function() human = ghost.entity and ghost.entity.human end)
     if not human then return false, "rider-has-no-body" end
@@ -26801,7 +26839,7 @@ do
         if wn == "" and not colliding and KCD2MP.horseAdoptEnabled ~= false and KCD2MP._mountedHorseName ~= owned then
             local world = nil
             pcall(function() world = System.GetEntityByName(owned) end)
-            if world and tostring(world.class or "") == "Horse" then
+            if world and KCD2MP_HorseHasLivePhysics(world) then
                 local wpos = nil
                 pcall(function() wpos = world:GetWorldPos() end)
                 if wpos then
@@ -26876,7 +26914,9 @@ do
         end
         local e = nil
         pcall(function() e = System.GetEntityByName(name) end)
-        if not (e and tostring(e.class or "") == "Horse") then return false, "not-loaded" end
+        if not (e and KCD2MP_HorseHasLivePhysics(e)) then
+            return false, (e and tostring(e.class or "") == "Horse") and "dormant-no-physics" or "not-loaded"
+        end
         local leg = w.peerHorseLegal[name]
         if not leg then
             local orig = false
@@ -27044,7 +27084,8 @@ do
         local colliding = KCD2MP_M3IsCollidingPeerHorse(src, name)
         local e = nil
         if not colliding then pcall(function() e = System.GetEntityByName(name) end) end
-        if not (e and tostring(e.class or "") == "Horse") then
+        local dormantWorld = (e ~= nil and tostring(e.class or "") == "Horse" and not KCD2MP_HorseHasLivePhysics(e))
+        if not (e and tostring(e.class or "") == "Horse") or dormantWorld then
             local prExisting = w.peerProxies[src]
             if prExisting and prExisting.entity then
                 local pp0 = nil
@@ -27068,7 +27109,7 @@ do
             end
             st.fetched = st.fetched + 1
             mp_log(string.format("WO160-HORSE stand-in fetch %s for %s: placed %.0f m beside ghost %s's avatar (%s)",
-                pr.name, name, w.horseSpotM, src, colliding and "colliding companion horse" or "world layer unstreamed"))
+                pr.name, name, w.horseSpotM, src, colliding and "colliding companion horse" or (dormantWorld and "world horse dormant/no-physics" or "world layer unstreamed")))
             return true
         end
 
@@ -27162,7 +27203,7 @@ do
                 local e = nil
                 pcall(function() e = System.GetEntityByName(pf.name) end)
                 local proxyRidden = KCD2MP.horseGhosts and KCD2MP.horseGhosts[src] and KCD2MP.horseGhosts[src].isPeerProxy
-                if e and tostring(e.class or "") == "Horse" and not proxyRidden
+                if e and KCD2MP_HorseHasLivePhysics(e) and not proxyRidden
                    and not (KCD2MP_W151HorseRidden and KCD2MP_W151HorseRidden(pf.name)) then
                     local tx, ty, tz, tyaw = pf.x, pf.y, pf.z, pf.yaw or 0
                     local pr = w.peerProxies[src]
