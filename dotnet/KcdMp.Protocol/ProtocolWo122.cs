@@ -109,8 +109,18 @@ public readonly record struct WorldSaved(uint Seq, long SenderUnixMs, byte Kind,
         {
             if (!file.StartsWith(prefix, StringComparison.Ordinal) || !file.EndsWith(".whs", StringComparison.Ordinal)) continue;
             var num = file.AsSpan(prefix.Length, file.Length - prefix.Length - 4);
-            if (num.Length == 3 && char.IsAsciiDigit(num[0]) && char.IsAsciiDigit(num[1]) && char.IsAsciiDigit(num[2]))
-                return (kind, pl, (ushort)((num[0] - '0') * 100 + (num[1] - '0') * 10 + (num[2] - '0')));
+            if (num.Length is >= 3 and <= 5 && (num.Length == 3 || num[0] != '0'))
+            {
+                uint val = 0;
+                bool ok = true;
+                for (int i = 0; i < num.Length; i++)
+                {
+                    if (!char.IsAsciiDigit(num[i])) { ok = false; break; }
+                    val = val * 10u + (uint)(num[i] - '0');
+                }
+                if (ok && val <= ushort.MaxValue)
+                    return (kind, pl, (ushort)val);
+            }
         }
         return null;
     }

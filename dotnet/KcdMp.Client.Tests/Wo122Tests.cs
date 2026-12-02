@@ -18,17 +18,24 @@ public class Wo122Tests
     [InlineData("crucialdecision003.whs", "playline0", Protocol.SaveKindCrucial, 0, 3)]
     [InlineData("exit.whs", "playline3", Protocol.SaveKindExit, 3, 0)]
     [InlineData("AutoSave100.WHS", "Playline4", Protocol.SaveKindAuto, 4, 100)]
+    [InlineData("save1000.whs", "playline1", Protocol.SaveKindManual, 1, 1000)]
+    [InlineData("autosave12345.whs", "playline1", Protocol.SaveKindAuto, 1, 12345)]
+    [InlineData("save65535.whs", "playline1", Protocol.SaveKindManual, 1, 65535)]
     public void Engine_named_saves_parse(string file, string dir, byte kind, byte playline, ushort idx)
     {
         var r = WorldSaved.ParsePath(P("C:", "saves", dir, file));
         Assert.Equal((kind, playline, idx), r);
+        if (kind != Protocol.SaveKindExit)
+            Assert.Equal(file.ToLowerInvariant(), new WorldSaved(1, 0, kind, playline, idx, new byte[16]).FileName);
     }
 
     [Theory]
     [InlineData("mpworld115.whs", "playline1")]      // the mod's transient world copy (WO-112 O1)
     [InlineData("mpworld115bad.whs", "playline1")]
     [InlineData("save 12.whs", "playline1")]
-    [InlineData("autosave42.whs", "playline1")]       // the engine always writes three digits
+    [InlineData("autosave42.whs", "playline1")]       // the engine pads < 1000 to three digits (%03u)
+    [InlineData("save0100.whs", "playline1")]         // leading zero on 4+ digits is not engine %03u formatting
+    [InlineData("save65536.whs", "playline1")]        // exceeds ushort wire range
     [InlineData("autosave042.whs.tmp", "playline1")]
     [InlineData("autosave042.whs", "playline1 - Copy")]
     [InlineData("autosave042.whs", "backups")]
