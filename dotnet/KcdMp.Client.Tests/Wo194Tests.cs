@@ -85,6 +85,27 @@ public class Wo194Tests
         Assert.Contains("off", Wo194Rules.StartRefusal(false, true, false, false));
         Assert.Contains("not in the world", Wo194Rules.StartRefusal(true, false, false, false));
         Assert.Contains("crime", Wo194Rules.StartRefusal(true, true, true, false));
+        Assert.Contains("already active", Wo194Rules.StartRefusal(true, true, false, false, anotherSceneActive: true));
+    }
+
+    [Fact]
+    public void Variant_cutscenes_in_the_same_module_match_while_sequential_scenes_stay_distinct()
+    {
+        // Weapon variants (Mutt's den, Trosky storm)
+        Assert.True(Wo194Rules.SameSceneVariant("hledaniPsa_meetingVorech_sword", "hledaniPsa_meetingVorech_mace"));
+        Assert.True(Wo194Rules.SameSceneVariant("hledaniPsa_meetingVorech_sword", "hledaniPsa_meetingVorech_bow"));
+        Assert.True(Wo194Rules.SameSceneVariant("vezniNaTroskach_pistaDefeatDuel_sword", "vezniNaTroskach_pistaDefeatDuel_alternativeWeapon"));
+        // Censored / uncensored variants (Wedding Godwin intermezzo)
+        Assert.True(Wo194Rules.SameSceneVariant("svatba_intermezzoBohuta_censored", "svatba_intermezzoBohuta_uncensored"));
+        // Duration / outcome variants
+        Assert.True(Wo194Rules.SameSceneVariant("naTroskach_ptacekExecution", "naTroskach_ptacekExecution_kratsi"));
+        Assert.True(Wo194Rules.SameSceneVariant("tarasMura_shaftFall_quest", "tarasMura_shaftFall_noquest_end"));
+        // Sequential scenes in the same ::hastes container or _after / End follow-ups must NOT match
+        Assert.False(Wo194Rules.SameSceneVariant("prepadeniVlasskehoDvora_saveHenry", "prepadeniVlasskehoDvora_wagonChase"));
+        Assert.False(Wo194Rules.SameSceneVariant("hladAZmar_bohuta_preaching", "hladAZmar_bohuta_preaching_after"));
+        Assert.False(Wo194Rules.SameSceneVariant("utokNaMalesov_duelWithCertWon", "utokNaMalesov_duelWithCertEnd"));
+        // Unrelated cutscenes must NOT match
+        Assert.False(Wo194Rules.SameSceneVariant("svatba_weddingCeremony", "svatba_fightWedding"));
     }
 
     [Fact]

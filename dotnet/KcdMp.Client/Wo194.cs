@@ -83,13 +83,45 @@ public static class Wo194Rules
     /// B2: why this machine does not start its own copy of the partner's scene (null = it does). Live: a CutsceneHandler goes back to idle
     /// (state 0, awake) after its scene played, so "idle" alone does not say the quest is at that step -- a scene this machine already played
     /// since its last load is never started again (the partner's own replay of it, after a reload, comes with a load here too).
+    /// Impatient Fork (0.65.6.4): never cross-enqueue a partner's cutscene while another in-game cutscene is already active/queued here.
     /// </summary>
-    public static string? StartRefusal(bool shared, bool inWorld, bool crimeScene, bool playedSinceLoad) =>
+    public static string? StartRefusal(bool shared, bool inWorld, bool crimeScene, bool playedSinceLoad, bool anotherSceneActive = false) =>
         !shared ? "mp_scene_ingame_shared off"
         : !inWorld ? "not in the world (loading or joining)"
         : crimeScene ? "a crime scene is never shared"
+        : anotherSceneActive ? "another in-game cutscene is already active or queued here"
         : playedSinceLoad ? "this machine already played it since its last load (its handler is idle again; not at that step)"
         : null;
+
+    /// <summary>
+    /// Impatient Fork (0.65.6.4): true when two cutscene names represent the same beat (identical, or mutually exclusive variants in the
+    /// same cutscene module such as weapon variants hledaniPsa_meetingVorech_sword/_mace/_bow or svatba_intermezzoBohuta_censored/_uncensored).
+    /// Excludes generic containers (::hastes) and sequential follow-ups (e.g. *_after, *End).
+    /// </summary>
+    public static bool SameSceneVariant(string? a, string? b)
+    {
+        if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
+        if (string.Equals(a, b, StringComparison.Ordinal)) return true;
+        var ha = HandlersOf(a);
+        var hb = HandlersOf(b);
+        if (ha.Count == 0 || hb.Count == 0) return false;
+        bool sharedMod = false;
+        foreach (var x in ha)
+        {
+            if (x.Module.EndsWith("::hastes", StringComparison.OrdinalIgnoreCase)) continue;
+            foreach (var y in hb)
+                if (string.Equals(x.Module, y.Module, StringComparison.Ordinal)) { sharedMod = true; break; }
+            if (sharedMod) break;
+        }
+        if (!sharedMod) return false;
+        if (IsSequentialFollowUp(a, b) || IsSequentialFollowUp(b, a)) return false;
+        return true;
+    }
+
+    private static bool IsSequentialFollowUp(string first, string second) =>
+        second.StartsWith(first + "_after", StringComparison.OrdinalIgnoreCase)
+        || (second.EndsWith("End", StringComparison.Ordinal) && !first.EndsWith("End", StringComparison.Ordinal)
+            && !first.EndsWith("_end", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>B2: the DLL's start result (op 61) as the answer the partner gets.</summary>
     public static int AnswerOfStart(byte result) => result switch { 1 => AnsStarted, 0 or 2 or 7 => AnsBystander, _ => AnsRefused };

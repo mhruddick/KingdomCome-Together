@@ -758,6 +758,9 @@ do
     KCD2MP_W137Session(true, false, true)   -- host
     KCD2MP_W151Unstuck("hard")
     check("l: mp_unstuck hard on host does not emit scene interrupt", #evts("w189_unstuck_scene") == 2, #evts("w189_unstuck_scene"))
+    KCD2MP_W151Unstuck("scene")
+    sc = evts("w189_unstuck_scene")
+    check("l: explicit mp_unstuck scene works on host too", #sc == 3 and sc[3] == "scene", sc[3])
     check("l: no Lua errors", #ERRS == 0, ERRS[1])
 end
 

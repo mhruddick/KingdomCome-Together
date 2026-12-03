@@ -222,7 +222,7 @@ public partial class GameBridge
             {
                 o.PlayMs = now; o.Held = false;
                 Wo203CamOnScene(true);   // WO-203B: the cutscene owns the camera; a listening view yields
-                var rem = _w194Remote.Values.FirstOrDefault(r => r.Name == name && r.EndedMs == 0);
+                var rem = _w194Remote.Values.FirstOrDefault(r => Wo194Rules.SameSceneVariant(r.Name, name) && r.EndedMs == 0);
                 if (rem is not null) { o.Partner = rem.Src; if (!W137Host) o.HostPlayedIt = true; }
                 Console.WriteLine($"WO194-SCENE '{name}' runs here (role={W194Role}){(rem is not null ? FormattableString.Invariant($", {(now - rem.AtMs) / 1000.0:F2} s after the partner's start") : "")}");
                 if (_w194Shared && W194Partnered && (o.Sent || rem is not null)) _ = Wo179SendAsync(Wo194Rules.Runs(o.Seq, name));
@@ -329,7 +329,7 @@ public partial class GameBridge
         Console.WriteLine($"WO194-BUS in from player {src}: '{text}'");
         long now = Environment.TickCount64;
         var own = _w194Own;
-        bool mine = own is not null && own.Name == m.Name;
+        bool mine = own is not null && Wo194Rules.SameSceneVariant(own.Name, m.Name);
         // WO-206 E: the scene instance. C and G name the partner's play by its seq, Z ends it; a clock sample, a skip's jump or its stop
         // from an older play of the same scene (or from one already ended) never reaches this copy
         if (m.Op is 'C' or 'G') _w206.Scenes.Begin(src, m.Name, m.Seq);
@@ -416,15 +416,16 @@ public partial class GameBridge
     private async Task<int> Wo194StartOwnCopyAsync(W194Remote r, W194Own? own)
     {
         long now = Environment.TickCount64;
-        if (own is not null && own.Name == r.Name && own.EndMs == 0 && now - own.EnqueueMs < 180_000)
+        bool ownActive = own is not null && own.EndMs == 0 && now - own.EnqueueMs < 180_000;
+        if (ownActive && Wo194Rules.SameSceneVariant(own!.Name, r.Name))
         {
-            Console.WriteLine($"WO194-START '{r.Name}': this quest already {(own.Held ? "holds" : own.PlayMs > 0 ? "plays" : "queued")} its own copy (both triggered)");
+            Console.WriteLine($"WO194-START '{r.Name}': this quest already {(own.Held ? "holds" : own.PlayMs > 0 ? "plays" : "queued")} its own copy '{own.Name}' (both triggered)");
             own.Partner = r.Src;
             if (!W137Host) own.HostPlayedIt = true;
             return Wo194Rules.AnsOwnAlready;
         }
-        bool played = _w194Played.ContainsKey(r.Name);
-        if (Wo194Rules.StartRefusal(_w194Shared, !(W179NotInWorld || _jj is not null), Wo179Rules.IsCrimeScene(r.Name), played) is string why)
+        bool played = _w194Played.Keys.Any(k => Wo194Rules.SameSceneVariant(k, r.Name));
+        if (Wo194Rules.StartRefusal(_w194Shared, !(W179NotInWorld || _jj is not null), Wo179Rules.IsCrimeScene(r.Name), played, anotherSceneActive: ownActive) is string why)
         {
             if (played) Interlocked.Increment(ref _w194Bystander);
             Console.WriteLine($"WO194-START '{r.Name}' not started here: {why}");
@@ -461,7 +462,7 @@ public partial class GameBridge
             if (r is { Res: 1 } s && s.T >= 0)
             {
                 o.LastT = s.T; o.LastTAtMs = at;
-                if (o.Partner != 255 || _w194Remote.Values.Any(x => x.Name == o.Name && x.EndedMs == 0))
+                if (o.Partner != 255 || _w194Remote.Values.Any(x => Wo194Rules.SameSceneVariant(x.Name, o.Name) && x.EndedMs == 0))
                     await Wo179SendAsync(Wo194Rules.Clock(o.Seq, (int)Math.Round(s.T * 1000), o.Name));
             }
             await Task.Delay((int)Wo194Rules.ClockEveryMs);
@@ -472,7 +473,7 @@ public partial class GameBridge
     {
         if (o.PlayMs == 0 || o.EndMs != 0) return;
         if (W202("cutscene_clock_v2")) { await Wo202ClockV2Async(o, src, partnerS, arrivedMs); return; }   // WO-202 V.1
-        long runsAt = _w194Remote.TryGetValue(src, out var rr) && rr.Name == o.Name ? rr.RunsAtMs : 0;
+        long runsAt = _w194Remote.TryGetValue(src, out var rr) && Wo194Rules.SameSceneVariant(rr.Name, o.Name) ? rr.RunsAtMs : 0;
         if (!Wo194Rules.IsFollower(o.PlayMs, runsAt)) return;   // this copy ran first: the partner follows it
         var g = await _combat.Wo194SeqGetAsync(o.Name);
         if (g is not { Res: 1 } own || own.T < 0) return;
@@ -492,7 +493,7 @@ public partial class GameBridge
     private void Wo194OnSkipKey()
     {
         var o = _w194Own;
-        if (o is null || o.PlayMs == 0 || o.EndMs != 0 || !_w194SkipBoth || !_w194Shared || o.Partner == 255 && !_w194Remote.Values.Any(r => r.Name == o.Name && r.EndedMs == 0)) return;
+        if (o is null || o.PlayMs == 0 || o.EndMs != 0 || !_w194SkipBoth || !_w194Shared || o.Partner == 255 && !_w194Remote.Values.Any(r => Wo194Rules.SameSceneVariant(r.Name, o.Name) && r.EndedMs == 0)) return;
         double lastS = o.LastT; long lastAt = o.LastTAtMs;
         _ = Task.Run(async () =>
         {

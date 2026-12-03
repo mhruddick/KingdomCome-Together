@@ -33,7 +33,7 @@ public partial class GameBridge
         {
             case "w189_cfg": Wo189OnCfg(arg); return;
             case "w189_test": if (W189Test) _ = Wo189TestAsync(arg); return;
-            case "w189_unstuck_scene": _ = Wo189InterruptStuckSceneAsync("manual-" + (arg ?? "scene"), "mp_unstuck scene", allowAnyCfg: true); return;
+            case "w189_unstuck_scene": _ = Wo189InterruptStuckSceneAsync("manual-" + (arg ?? "scene"), "mp_unstuck scene", manual: true); return;
         }
     }
 
@@ -416,27 +416,28 @@ public partial class GameBridge
     private int _w189CutBusy;
 
     /// <summary>
-    /// Impatient Fork (0.65.6.3): aborts a stuck joiner fader/interactive scene via C_CutscenePlayer::Interrupt,
-    /// restores faders/HUD, and kicks any owed snapshot so PlayerProfileManager[0x8] can save again.
+    /// Impatient Fork (0.65.6.3/0.65.6.4): aborts a stuck fader/interactive scene via C_CutscenePlayer::Interrupt,
+    /// restores faders/HUD, and (on joiner) kicks any owed snapshot so PlayerProfileManager[0x8] can save again.
+    /// Automated calls remain joiner-only (mode 2); explicit manual `mp_unstuck scene` uses mode 3 on host or joiner.
     /// </summary>
-    private async Task<bool> Wo189InterruptStuckSceneAsync(string name, string why, bool allowAnyCfg = false)
+    private async Task<bool> Wo189InterruptStuckSceneAsync(string name, string why, bool manual = false)
     {
-        if (!W137Joiner) return false;
-        if (!allowAnyCfg && !_w189Release) return false;
+        if (!manual && (!W137Joiner || !_w189Release)) return false;
         try
         {
             var cs = await _combat.Wo189CutsceneAsync();
-            ulong targetCfg = cs is { Active: true, Cfg: > 0 } a ? a.Cfg : 0ul;
-            if (targetCfg == 0 && !allowAnyCfg) return false;
-            byte? ir = await _combat.Wo189CutsceneReleaseAsync(2, targetCfg);
-            Console.WriteLine($"WO189-CUTSCENE interrupt '{name}' ({why}, cfg=0x{targetCfg:X}) -> result={(ir?.ToString() ?? "no answer")} (1=interrupted, 0=none/changed, 2=not-armed, 3=fault, 5=refused)");
+            ulong targetCfg = manual ? 0ul : (cs is { Active: true, Cfg: > 0 } a ? a.Cfg : 0ul);
+            if (targetCfg == 0 && !manual) return false;
+            byte mode = manual ? (byte)3 : (byte)2;
+            byte? ir = await _combat.Wo189CutsceneReleaseAsync(mode, targetCfg);
+            Console.WriteLine($"WO189-CUTSCENE interrupt '{name}' ({why}, mode={mode}, cfg=0x{targetCfg:X}) -> result={(ir?.ToString() ?? "no answer")} (1=interrupted, 0=none/changed, 2=not-armed, 3=fault, 5=refused)");
             if (ir == 1)
             {
                 Interlocked.Increment(ref _w189CutInterrupts);
                 _w189Cut.Clear();
                 _w189Pos.Reset();
                 _ = ExecLuaAsync("pcall(function() System.SetCVar(\"wh_ui_FaderSuspend\", 0) end); if KCD2MP_W172HudRestore then pcall(KCD2MP_W172HudRestore, \"w189-interrupt\") end");
-                _ = Wo184KickAsync();
+                if (W137Joiner) _ = Wo184KickAsync();
                 return true;
             }
         }

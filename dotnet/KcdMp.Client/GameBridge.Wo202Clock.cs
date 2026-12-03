@@ -25,7 +25,7 @@ public partial class GameBridge
 
     private async Task Wo202ClockV2Async(W194Own o, byte src, double partnerS, long arrivedMs)
     {
-        long runsAt = _w194Remote.TryGetValue(src, out var rr) && rr.Name == o.Name ? rr.RunsAtMs : 0;
+        long runsAt = _w194Remote.TryGetValue(src, out var rr) && Wo194Rules.SameSceneVariant(rr.Name, o.Name) ? rr.RunsAtMs : 0;
         if (!Wo194Rules.IsFollower(o.PlayMs, runsAt)) return;   // this copy ran first: the partner follows it
         long now = Environment.TickCount64;
         double est;

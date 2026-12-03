@@ -568,7 +568,8 @@ uint8_t handle(uint8_t op, const uint8_t* body, size_t len, uint8_t* out, size_t
         case kOpCutsceneRelease: {
             if (len != 10 || cap < 1) return wo163::kRBadRequest;
             *outLen = 1;
-            if (!joiner_acts(g_release)) { out[0] = 5; logf("WO189-CUTSCENE release refused: %s", g_role.load() != 2 ? "not the joiner (the host's cutscenes are never released)" : "mp_cutscene_release is off"); return wo163::kROk; }
+            const bool manualInterrupt = (body[1] == 3);
+            if (!manualInterrupt && !joiner_acts(g_release)) { out[0] = 5; logf("WO189-CUTSCENE release refused: %s", g_role.load() != 2 ? "not the joiner (the host's cutscenes are never released)" : "mp_cutscene_release is off"); return wo163::kROk; }
             void* pl = cutscene_player();
             if (!pl) { out[0] = 2; logf("WO189-CUTSCENE release not armed: %s", g_csWhy); return wo163::kROk; }
             uint64_t want = 0; std::memcpy(&want, body + 2, 8);
@@ -585,13 +586,15 @@ uint8_t handle(uint8_t op, const uint8_t* body, size_t len, uint8_t* out, size_t
                 logf("WO189-CUTSCENE released: C_CutscenePlayer::PlayCutscene(player, &active) -- the call the quest node's own PlayCutscene input makes; "
                      "in_progress=%d [n=%u]", prog ? 1 : 0, c_releases.load());
                 out[0] = 1;
-            } else if (body[1] == 2) {
-                if (want != 0 && (!cfg || reinterpret_cast<uint64_t>(cfg) != want)) { out[0] = 0; logf("WO189-CUTSCENE interrupt refused: the player's active configuration changed (now %p)", cfg); return wo163::kROk; }
+            } else if (body[1] == 2 || manualInterrupt) {
+                if (!manualInterrupt && want != 0 && (!cfg || reinterpret_cast<uint64_t>(cfg) != want)) { out[0] = 0; logf("WO189-CUTSCENE interrupt refused: the player's active configuration changed (now %p)", cfg); return wo163::kROk; }
                 if (!g_interrupt) { out[0] = 2; logf("WO189-CUTSCENE Interrupt not armed (its slot was not found)"); return wo163::kROk; }
                 KCDMP_FAULT_CALL(site, "wo189::Interrupt");
                 if (!fault::guarded(site, [&] { g_interrupt(pl); })) { out[0] = 3; logf("WO189-CUTSCENE Interrupt FAULTED"); return wo163::kROk; }
                 c_interrupts.fetch_add(1);
-                logf("WO189-CUTSCENE Interrupt called (the last resort: the player's full abort, which also empties its queue) [n=%u]", c_interrupts.load());
+                logf("WO189-CUTSCENE Interrupt called (%s, role=%u; empties the cutscene player's queue) [n=%u]",
+                     manualInterrupt ? "manual mp_unstuck scene" : "the last resort: the player's full abort",
+                     static_cast<unsigned>(g_role.load()), c_interrupts.load());
                 out[0] = 1;
             } else return wo163::kRBadRequest;
             return wo163::kROk;
