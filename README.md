@@ -11,15 +11,43 @@
   <a href="https://github.com/DeepFriedDepp/KingdomCome-Together/releases/latest"><img alt="Latest release" src="https://img.shields.io/badge/latest%20release-v0.63.9-8a3324?style=flat-square"></a>
   <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-Windows-555555?style=flat-square">
   <a href="LICENSE"><img alt="License: GPLv3" src="https://img.shields.io/badge/license-GPLv3-2c3e50?style=flat-square"></a>
-  <a href="https://dsc.gg/kcd2-together"><img alt="Discord" src="https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white&style=flat-square"></a>
+  <a href="https://discord.gg/Yj3gqqeFhQ"><img alt="Discord" src="https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white&style=flat-square"></a>
 </p>
 
 <p align="center">
   <a href="#install-and-play"><strong>Install</strong></a> ·
   <a href="docs/QUICKSTART.md"><strong>Quick start</strong></a> ·
   <a href="docs/KNOWN-ISSUES.md"><strong>Known issues</strong></a> ·
-  <a href="https://dsc.gg/kcd2-together"><strong>Discord</strong></a>
+  <a href="https://discord.gg/r9EtEGf2Wq"><strong>Discord</strong></a>
 </p>
+
+---
+
+## About this fork (*The Impatient Fork*)
+
+This repository (`mhruddick/KingdomCome-Together`) is an **unofficial community fork** of the official
+**[DeepFriedDepp/KingdomCome-Together](https://github.com/DeepFriedDepp/KingdomCome-Together)** project — currently synced through
+upstream **0.65.6** (combat hit flinching, enemy stealth/perception & camp aggro splitting, clinches/grabs, enemy combo chains,
+seated/sleeping joiner NPCs, shop/dialogue fixes, native walking, and joiner crash fixes).
+
+Why *"Impatient"*? Because instead of pausing our co-op playthroughs to file traces and wait on upstream priorities, we've been
+fixing friction points and adding per-player co-op persistence as we play. Every build transparently reports
+`Unofficial build — Impatient Fork (not made by Kingdom Come: Together)` in the launcher, mod menu, and bug reports. If you run
+into issues on this fork, please keep upstream's bug tracker clean — they belong here, not upstream.
+
+### Plain-English diff vs. upstream `0.65.6`
+
+| Area | What this fork adds / changes |
+|---|---|
+| **Personal Stashes & Safe Drops (M1)** | Extensible `.hblk` v2 save format isolating each player's own bedside/inn chest stash, plus race-free ground drop sync across books, bows/crossbows, torches, lamps, and disconnects. |
+| **Shared World Chests & Bird Nests (M2)** | World chests addressed by coordinates with lazy host sync, stack-safe partial transfers, persistent item tombstones, chest re-open deadlock fix, and synced bird-nest knockdowns. |
+| **Independent Horses & Tack (M3)** | Full `.hblk` v2 splice of each player's own horse, stats, saddlebags, and equipped tack; bracketed Trosky horse alias support (`lh<8hex>`); cross-region far whistle; parking & legality; dormant/no-physics encounter-horse guards. *(Upstream's simpler `mp_own_horse` / `mp_saddlebags` switches default to `off` here.)* |
+| **Per-Player Reputation, Crime & Bathhouse (M4)** | Independent per-player faction reputation/renown/NPC opinions, selective dialogue isolation (haggle/bathhouse/solo chitchat stay local while quest & listened-in talks share), `individual` crime mode by default with save-paired joiner bounty rollback, and shared bathhouse time-skips. |
+| **Books, Skillbooks & Alchemy Recipes** | Isolates each player's read books, skillbook progress, and learned alchemy recipes in `.hblk` v2 so joining doesn't overwrite them with the host's. |
+| **Rejoin, Sleep Keys & Save Filenames** | Pre-load barrier + spawn-storm disarm preventing in-world rejoin `PostLoadReconstruction` timeouts, native `F11`/`F12` sleep/rejoin prompt fallback, and support for 4- and 5-digit KCD2 save filenames (`save1000.whs+`). |
+| **Quiet Logs & Clean Shutdown** | Silences per-frame agent telemetry unless `--verbose` is passed, and cleanly stops all companion & trace processes when the launcher exits. |
+
+Architecture decisions and upstream conflict invariants are tracked in **[docs/adr/](docs/adr/README.md)**.
 
 ---
 

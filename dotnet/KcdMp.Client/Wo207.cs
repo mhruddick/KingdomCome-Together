@@ -24,6 +24,27 @@ public static class Wo207Trace
     /// <summary>A joined conversation's pipe calls (the starter's camera pump and its options/lines polls, the listener's lane): with
     /// mp_conv_pipe_first they count as a frame's at the pipe's gate (CombatPipe.FramesFirst), never behind the background polls.</summary>
     public const int ConvKind = 0x2000;
+    /// <summary>PR11 (2026-11-15): the copies' own control calls -- the native writer's binds and unbinds, a swing's write hold, the
+    /// writer's 1 Hz heartbeat. They count as a frame's at the pipe's gate: as background callers they waited behind ~86 polls a
+    /// second (MP-W207-Q pipe_bg_ms on the joiner: p50 1.3 s, p90 6.2 s, max 41.9 s in one session) and only 92 of 265 binds the
+    /// mod asked for reached the DLL. WO-225: mp_w225_copy_lane off = the old background calls.</summary>
+    public const int CopyKind = 0x3000;
+    public static volatile bool CopyPipeFirst = true;   // WO-225: set by the agent from its switch (GameBridge.Wo225)
+    /// <summary>Marks the calling flow's pipe calls as the copies' (call at the top of the async flow that makes them).</summary>
+    public static void CopyFirst() { if (CopyPipeFirst) Kind.Value = CopyKind; }
+
+    /// <summary>PR11 8: the local player's native position read (0x0A), the source of this player's figure on the partner's machine,
+    /// waited behind the polls as well (read cadence p95 0.4-0.7 s, max 4.9 s; the host saw this joiner's packets 240-500 ms apart with
+    /// 1.5-2.6 s holes -- the figure its NPCs fight). WO-225: mp_w225_pos_lane.</summary>
+    public const int PosKind = 0x3002;
+    public static volatile bool PosPipeFirst = true;   // WO-225: set by the agent from its switch (GameBridge.Wo225)
+    public static void PosFirst() { if (PosPipeFirst) Kind.Value = PosKind; }
+
+    /// <summary>PR11 9: a host death applied on a copy runs its pipe calls (the guard's lift, ApplyDeath, the releases) in the first
+    /// lane. WO-225: mp_w225_death_wait.</summary>
+    public const int DeathKind = 0x3003;
+    public static volatile bool DeathPipeFirst = true;   // WO-225: set by the agent from its switch (GameBridge.Wo225)
+    public static void DeathFirst() { if (DeathPipeFirst) Kind.Value = DeathKind; }
 
     public sealed class Row
     {
@@ -189,7 +210,7 @@ public static class Wo207Rules
     /// <summary>B.2: the action kinds whose body starts with the sender's own ms (WO-121's combat moments, judged against
     /// Protocol.EventStaleMs): an attack, a jump, a block, a dodge, an NPC's attack row or hit, an avatar's hit, recoil or clinch.</summary>
     public static bool StampedActionKind(byte k) => (ActionKind)k is ActionKind.Attack or ActionKind.Jump or ActionKind.BlockImpulse or ActionKind.Dodge
-        or ActionKind.NpcAttack or ActionKind.NpcHit or ActionKind.AvatarHit or ActionKind.AvatarRecoil or ActionKind.AvatarClinch;
+        or ActionKind.NpcAttack or ActionKind.NpcHit or ActionKind.AvatarHit or ActionKind.AvatarRecoil or ActionKind.AvatarClinch or ActionKind.FigureClinch or ActionKind.NpcChain;
 
     /// <summary>B.2: how far a stamped combat action (an ActionDown payload: [sourceGhostId:1][kind:1][seq:2][phase:1][gen:4][len:1][body],
     /// the body starting with the sender's ms) is behind its sender's newest position stamp; null when it is not such an action or nothing

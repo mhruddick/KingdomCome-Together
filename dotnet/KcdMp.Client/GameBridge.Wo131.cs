@@ -118,6 +118,15 @@ public partial class GameBridge
         Wo131HitCheck? hc = null;
         try { hc = await _combat.Wo131HitCheckAsync(soul, npcName); } catch { }
         var (v, h) = Wo131Rules.GateJoinerHit(hc, health);
+        // WO-222 D (flee_live): a fleeing enemy's copy runs a step or two behind its host NPC's newest position (the bench's chase: 3.1 and
+        // 3.7 m, both touches dropped as "far from the host" -- the runner the joiner could not kill); the host's engine judges it there
+        if (v == Wo131Rules.HitVerdict.DropFar && hc is { } fh && W222On("flee_live") && _w222FleeEngaged.ContainsKey(npcName) && fh.DistM >= 0
+            && fh.DistM <= Wo222Rules.FleeHitMaxDistM)
+        {
+            v = Wo131Rules.HitVerdict.Forward; h = health;
+            Interlocked.Increment(ref _w222FleeHitsForwarded);
+            Console.WriteLine(FormattableString.Invariant($"MP-W222 flee hit on {npcName} forwarded at {fh.DistM:F2} m from the host's place -- a running enemy's copy trails its host NPC"));
+        }
         if (v != Wo131Rules.HitVerdict.Forward)
         {
             Interlocked.Increment(ref _w131HitsDropped);
@@ -210,12 +219,50 @@ public partial class GameBridge
     /// <summary>1c: right before the host's death is applied to a copy, lift its guard.</summary>
     private async Task Wo131BeforeDeathAsync(string name)
     {
-        if (!_w131Guarded.TryRemove(name, out uint eid)) return;
+        // PR11 9 (joiner 15:08-15:11): the 0x31 / 0x27 / owner-death routes apply one death at once. The first took the name
+        // here and waited at the pipe for the lift; the next found no name, applied ApplyDeath on the still-guarded copy (its
+        // imm buff left it at hp 1, alive) and the copy died 6-26 s later, upright. The second route now waits for the lift.
+        uint eid;
+        TaskCompletionSource? mine = null;
+        Task? pending = null;
+        lock (_pr11GuardOff)
+        {
+            if (_w131Guarded.TryRemove(name, out eid))
+            {
+                mine = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _pr11GuardOff[name] = mine.Task;
+            }
+            else _pr11GuardOff.TryGetValue(name, out pending);
+        }
+        if (mine is null)
+        {
+            if (Pr11DeathGuardWait && pending is not null)
+            {
+                Interlocked.Increment(ref _pr11GuardOffWaits);
+                try { await pending.WaitAsync(TimeSpan.FromSeconds(10)); } catch { }
+            }
+            return;
+        }
+        try { await Wo131GuardOffAsync(name, eid); }
+        finally
+        {
+            mine.TrySetResult();
+            lock (_pr11GuardOff) { _pr11GuardOff.TryRemove(new KeyValuePair<string, Task>(name, mine.Task)); }
+        }
+    }
+
+    private async Task Wo131GuardOffAsync(string name, uint eid)
+    {
         try { await _combat.Wo131CopyGuardAsync(false, eid); } catch { }
         await Wo132DiscardAsync(false, eid);
         if (_w132Engaged.TryRemove(name, out var eg)) { try { await _combat.Wo132EngageAsync(false, eg.Eid, default); } catch { } }
         Console.WriteLine($"MP-WO131 copy guard off {name}: the host's death is applied now, at the host's position");
     }
+
+    // PR11 9: a guard lift in flight per name (a concurrent death route awaits it). WO-225: mp_w225_death_wait.
+    private readonly ConcurrentDictionary<string, Task> _pr11GuardOff = new(StringComparer.OrdinalIgnoreCase);
+    private long _pr11GuardOffWaits;
+    private bool Pr11DeathGuardWait => W225On("w225_death_wait");   // WO-225: mp_w225_death_wait
 
     // -------------------------------------------------------------------- host
 

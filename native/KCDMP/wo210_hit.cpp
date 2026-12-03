@@ -7,10 +7,12 @@
 #include "wo210_rules.h"
 #include "wo210_kd.h"
 #include "wo203.h"
+#include "wo208.h"   // PR11 30c: pr11_in_duel
 #include "wo173.h"
 #include "wo172.h"
 #include "wo165_rules.h"
 #include "anchors.h"
+#include "blow_ledger.h"
 #include "engine.h"
 #include "fault_guard.h"
 #include "hits.h"
@@ -151,11 +153,11 @@ bool gate(void* rpg, void* result, void* hitIn, void* flags) {
         return false;
     }
     if (!model) return false;
-    if (type == none) { c_noneType.fetch_add(1); return true; }   // the engine: no attack type, no core -- for a copy nothing at all
+    if (type == none) { c_noneType.fetch_add(1); blow_ledger::on_player_blow(veid, blow_ledger::kGatedNoType); return true; }   // the engine: no attack type, no core -- for a copy nothing at all
     const double now = now_s();
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if (repeat_filtered(g_win, veid, skip != 0, now, g_timeoutS.load())) { c_repeat.fetch_add(1); return true; }
+        if (repeat_filtered(g_win, veid, skip != 0, now, g_timeoutS.load())) { c_repeat.fetch_add(1); blow_ledger::on_player_blow(veid, blow_ledger::kGatedRepeat); return true; }
     }
     // the engine's own dry run under the attacker actor's lock, exactly as RPGProcessHit calls the core but for apply = 0
     float str = strength;
@@ -185,6 +187,7 @@ bool gate(void* rpg, void* result, void* hitIn, void* flags) {
         else c_queueFull.fetch_add(1);
     }
     c_blows.fetch_add(1);
+    blow_ledger::on_player_blow(veid, blow_ledger::kGatedSent);   // WO-222 E: a touch of this player's blade on a copy, sent to the host
     return true;
 }
 
@@ -399,7 +402,13 @@ void tick() {
         if (on) {
             npcdrive::BoundBody bb[kRows];
             const int n = npcdrive::bound_bodies(bb, kRows);
-            for (int i = 0; i < n; ++i) if (bb[i].eid && !motion::is_avatar_eid(bb[i].eid)) copies.insert(bb[i].eid);
+            // PR11 30c: a copy in the local duel is judged by this engine (its own brain blocks; the verdict goes to the host)
+            // PR11 33c (host): this world's own NPC bound for a partner's duel (PR11 32) is no copy -- the host player's blows on it are
+            // this engine's (20.11: ten swings of the host on such an NPC were all "not judged here, sent to the host" -- to itself -- so
+            // none landed and none took its aggro)
+            for (int i = 0; i < n; ++i)
+                if (bb[i].eid && !motion::is_avatar_eid(bb[i].eid) && !wo208::pr11_in_duel(bb[i].eid) && !wo208::pr11_remote_duel(bb[i].eid))
+                    copies.insert(bb[i].eid);
         }
         rebuild(on, copies);
         contexts(fx_wanted(), copies, now);

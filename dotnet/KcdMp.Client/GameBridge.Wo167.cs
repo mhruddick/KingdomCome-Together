@@ -354,6 +354,17 @@ public partial class GameBridge
             if (_w190CopyWeaponHold && Wo190Rules.Lights.Contains(right)) return;   // WO-190 A2: a torch is never a fighting copy's weapon
             w = right;
         }
+        // PR11 35 (20.11 14:33, "NPCs that turn to player 2 attack me with fists"): in this player's local duel the host's NPC only replays
+        // the copy's moves (its own hand reads empty 0.6 s after the duel starts: ttkc_man_1 14:33:02 R=-, 14:33:03 R=bdb6...) -- that row
+        // holstered the copy's weapon and drew it again a second later. In a duel the copy's own brain holds the weapon: an empty hand is
+        // neither remembered (the duel's end draws the known weapon) nor told; a weapon is remembered only.
+        if (Pr11DuelActive(r.Name))
+        {
+            if (w != "-") _w167HostWeapon[r.Name] = w;
+            long k = Interlocked.Increment(ref _pr11DuelHandsIgnored);
+            if (k <= 20 || k % 50 == 0) Console.WriteLine($"PR11-35 npc={r.Name}: the host's hand row ({(w == "-" ? "empty" : w[..Math.Min(8, w.Length)])}) ignored -- in the local duel its own brain holds the weapon [n={k}]");
+            return;
+        }
         string was = _w167HostWeapon.TryGetValue(r.Name, out var pw) ? pw : "";
         _w167HostWeapon[r.Name] = w;
         if (w == was) return;
@@ -369,19 +380,25 @@ public partial class GameBridge
             Interlocked.Increment(ref w == "-" ? ref _w214Holsters : ref _w214Draws);
             Console.WriteLine($"WO214-DRAW npc={r.Name} hand={(w == "-" ? "-" : w[..Math.Min(8, w.Length)])} told={(w == "-" ? "sheathe" : "draw")} (the host NPC's hand changed)");
         }
-        await ExecLuaAsync($"if KCD2MP_W167Weapon then KCD2MP_W167Weapon(\"{r.Name}\", \"{w}\", \"{(drawEvent ? "hands214" : "hands")}\") end");
+        Wo224OnHostWeapon(r.Name, w);   // WO-224 A: the DLL is told the host NPC's weapon class (the copy's, until the item is in its hand)
+        // WO-224 A: the host NPC's left hand rides along (the copy's hands are checked against both after the draw)
+        string left224 = ExtraRow.ClassText(r.Left);
+        await ExecLuaAsync($"if KCD2MP_W167Weapon then KCD2MP_W167Weapon(\"{r.Name}\", \"{w}\", \"{(drawEvent ? "hands214" : "hands")}\", \"{(Guid.TryParse(left224, out _) ? left224 : "-")}\") end");
     }
 
     /// <summary>C2: a host attack row played on a copy says armed or unarmed -- the copy follows (with the host's class when known).</summary>
     private void Wo167RowWeapon(string npc, ActionRowCatalog.Row row)
     {
         if (!_w167CopyWeapons) return;
+        if (Pr11DuelActive(npc)) return;   // PR11 35: a duel copy's own brain holds its weapon
         bool? armed = Wo167Rules.RowArmed(row.Tags);
         if (armed is null) return;
         string cls = armed == false ? "-" : (_w167HostWeapon.TryGetValue(npc, out var w) && w != "-" ? w : "?");
         Interlocked.Increment(ref _w167WeaponCalls);
         _ = ExecLuaAsync($"if KCD2MP_W167Weapon then KCD2MP_W167Weapon(\"{npc}\", \"{cls}\", \"row\") end");
     }
+
+    private long _pr11DuelHandsIgnored;
 
     /// <summary>C2: the host reported its NPC in combat in the last 10 s (WO-164's own record of the host's combat events).</summary>
     private bool W167HostFought(string npc) => _w164HostCombatTold.TryGetValue(npc, out long at) && Environment.TickCount64 - at < 10_000;

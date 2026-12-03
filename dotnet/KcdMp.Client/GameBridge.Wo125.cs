@@ -178,6 +178,7 @@ public partial class GameBridge
             {
                 Wo134OnHostWorld(tag, md5, loaded);         // WO-134: the host's chest ledger pairs with this save
                 Wo139OnHostWorld(tag, md5, loaded, path);   // M4: the host's per-player crime store pairs with this save
+                if (W221OwnHorse) Wo221HorseOnHostWorld(tag, md5, loaded);   // WO-221 D.1: only when mp_own_horse is enabled (M3 is primary on this fork)
             }
             if (seed is uint && _sharedWorld && config.IsHosting) _henry.MarkHosted(tag);   // WO-157: this install's own playthrough (the launcher's host flow only)
             Console.WriteLine($"MP-HENRY host: world {tag} ({why}: {SaveDisplay(path)}, md5 {md5[..8]} = the save's footer MD5) player={who.Player} henry={On(who.IsHenry)} branch_depth={BranchNewestFirst().Count}");

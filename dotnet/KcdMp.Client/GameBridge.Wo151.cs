@@ -136,6 +136,7 @@ public partial class GameBridge
     {
         if (!RowEvent.TryFromBytes(a.Payload, out var ne) || ne.Name.Length == 0) return;
         Interlocked.Increment(ref _w151HitRowsIn);
+        long w222Arrived = Environment.TickCount64;   // WO-222 B.1
         if (!_w151Reactions || !_npcRows) return;
         if (catalog is null || !catalog.TryGet(ne.Row, out var row))
         {
@@ -145,6 +146,7 @@ public partial class GameBridge
         if (!_npcEntityIds.TryGetValue(ne.Name, out uint neid))
         {
             Console.WriteLine($"MP-ACTION section=inbound kind=NpcHit npc={ne.Name} dispatch=dropped-no-entity (not a puppet here)");
+            Wo222NoteReactionNoBody(ne.Name, "no-body-here");
             Wo191AskBody(ne.Name, "hit-row-no-body");   // WO-191 3b
             return;
         }
@@ -162,6 +164,7 @@ public partial class GameBridge
         else if (!r.Ok && _w187HitFallback) r = await Wo187HitFallbackAsync(ne.Name, neid, ne.Row, row, r.ReasonTag, ct) ?? r;
         else if (r.Ok && _w187HitFallback && !deathRow) _ = Wo187HitShownAsync(ne.Name, neid, ne.Row, row, ct);   // queued is not shown: looked at in 0.15 s
         if (r.Ok) await ExecLuaAsync($"if KCD2MP_NpcNativeSwingHold then KCD2MP_NpcNativeSwingHold(\"{ne.Name}\") end");
+        Wo222NoteReaction(ne.Name, neid, row.Spec, w222Arrived, r.Ok, r.ReasonTag);
     }
 
     private void Wo151OnCfg(string? arg)
@@ -700,6 +703,7 @@ public partial class GameBridge
         Wo201OnDisconnect();   // WO-201: its parts' session state goes
         Wo202OnDisconnect();
         Wo203OnDisconnect();
+        Wo223OnDisconnect();   // WO-223: the engine's own detail radius back, no attention pair named
         Wo151SceneReset("disconnect");
         Wo184Reset("disconnect");
         Wo167SceneReset();

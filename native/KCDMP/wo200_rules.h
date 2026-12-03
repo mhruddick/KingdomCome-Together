@@ -43,9 +43,10 @@ enum class Method : uint8_t {
     PlayerReward,  // CreatePlayerReward (rewards, createmoney_player), EquipPlayersItem, UnequipPlayersItem: always the player
     AddBuff,       // AddBuff: a buff on whose body the soul input names
     SetState,      // SetState (HealTo, set health): a soul's health / stamina / ... written
-    Damage,        // TakeDamage (KillNpc), Revive, Kill: a soul's life
+    Damage,        // TakeDamage (KillNpc), Revive: a soul's life
     Items,         // CreateItems, MoveItems (inventories: money when the library around it is a money one)
-    PlayerHorse,   // ReplacePlayerHorse, SetPlayerHorse, ClearPlayerHorse: always the player's own horse assignment
+    PlayerHorse,   // ReplacePlayerHorse, SetPlayerHorse, ClearPlayerHorse: always the player's own horse assignment (M3 + WO-221 D.1)
+    KillSoul,      // Kill: a soul's life (also gated as old-horse disposal by WO-221 D.1 horse_pass or M3 horseDisposeParent)
 };
 
 inline const char* last_segment(const char* name) {
@@ -65,7 +66,8 @@ inline Method method_kind(const char* methodName) {
         return Method::PlayerHorse;
     if (!std::strcmp(s, "AddBuff")) return Method::AddBuff;
     if (!std::strcmp(s, "SetState")) return Method::SetState;
-    if (!std::strcmp(s, "TakeDamage") || !std::strcmp(s, "Revive") || !std::strcmp(s, "Kill")) return Method::Damage;
+    if (!std::strcmp(s, "TakeDamage") || !std::strcmp(s, "Revive")) return Method::Damage;
+    if (!std::strcmp(s, "Kill")) return Method::KillSoul;
     if (!std::strcmp(s, "CreateItems") || !std::strcmp(s, "MoveItems")) return Method::Items;
     return Method::Other;
 }
@@ -111,11 +113,11 @@ struct Cfg {
 // Does the decision for this node need its soul inputs read? (Only then does the caller read them: a read runs the node's data inputs.)
 inline bool needs_target(uint8_t role, Kind k, Method m, bool inClosure, bool mirrorTalker, const Cfg& c) {
     const bool soulKind = k == Kind::BodyEffect || k == Kind::Interrupt ||
-                          (k == Kind::Function && (m == Method::AddBuff || m == Method::SetState || m == Method::Damage));
+                          (k == Kind::Function && (m == Method::AddBuff || m == Method::SetState || m == Method::Damage || m == Method::KillSoul));
     // I.5's puppet kinds (the WO's list) plus a copy's health written by the joiner's graph (II.1: the host's value only)
     if (role == kRoleJoiner && c.joined && c.puppets &&
         (k == Kind::Behaviour || k == Kind::EntityContext || k == Kind::SchedulerLink || k == Kind::Interrupt ||
-         (k == Kind::Function && (m == Method::SetState || m == Method::Damage))))
+         (k == Kind::Function && (m == Method::SetState || m == Method::Damage || m == Method::KillSoul))))
         return true;
     if (role == kRoleJoiner && c.joined && c.route && mirrorTalker && soulKind) return true;
     if (role == kRoleHost && inClosure && c.route && soulKind) return true;
@@ -129,11 +131,11 @@ inline Verdict decide(uint8_t role, Kind k, Method m, Target t, bool inClosure, 
                       const Cfg& c, Scene scene = Scene::Unknown, bool horseDisposeParent = false) {
     if (k == Kind::None) return Verdict::Run;
     const bool playerBody = (k == Kind::BodyEffect || k == Kind::Interrupt ||
-                             (k == Kind::Function && (m == Method::AddBuff || m == Method::SetState || m == Method::Damage))) && t == Target::Player;
+                             (k == Kind::Function && (m == Method::AddBuff || m == Method::SetState || m == Method::Damage || m == Method::KillSoul))) && t == Target::Player;
     const bool alwaysPlayer = k == Kind::RewardPlayer || (k == Kind::Function && m == Method::PlayerHorse) ||
                               (k == Kind::Function && m == Method::PlayerReward) ||
                               (k == Kind::Function && m == Method::Items && moneyParent) ||
-                              (k == Kind::Function && m == Method::Damage && horseDisposeParent);
+                              (k == Kind::Function && (m == Method::Damage || m == Method::KillSoul) && horseDisposeParent);
     if (role == kRoleJoiner && c.joined) {
         // I.5 first: a quest behaviour on a puppet never runs here, whatever started it (the WO's list: behaviours -- duels, tours,
         // skirmishes --, entity contexts, scheduler links, the teleport interrupts, KillNpc's damage), nor a health written into a copy
@@ -141,7 +143,7 @@ inline Verdict decide(uint8_t role, Kind k, Method m, Target t, bool inClosure, 
         // refused: no host value replaces them yet (a listed gap) and the mirrored quest state gives them as the host's world does.
         if (c.puppets) {
             const bool puppetKind = k == Kind::Behaviour || k == Kind::EntityContext || k == Kind::SchedulerLink || k == Kind::Interrupt ||
-                                    (k == Kind::Function && (m == Method::SetState || m == Method::Damage));
+                                    (k == Kind::Function && (m == Method::SetState || m == Method::Damage || m == Method::KillSoul));
             if (puppetKind && t != Target::Player) return Verdict::PuppetRefused;
         }
         // I.3 on the joiner: the host's own conversation's consequences, mirrored here, reach the host's Henry only.
@@ -166,6 +168,22 @@ inline Verdict decide(uint8_t role, Kind k, Method m, Target t, bool inClosure, 
         if (c.route && (alwaysPlayer || playerBody)) return Verdict::TalkerOnlyHost;
     }
     return Verdict::Run;
+}
+
+// WO-221 D.1 (mp_own_horse): the game has one player and so one "player's horse": the quest graph of a purchase or a gift sets it
+// (ReplacePlayerHorse) and, when the player had one, disposes of the old horse (Kill, the body hidden). Run for the wrong player that
+// takes his partner's new horse for his own and kills his own horse. So where a conversation is not this machine's player's -- the
+// host inside a joiner's replay closure, the joiner inside its mirror of the host's own conversation -- the node is passed through:
+// not run, its OnExec pulsed, so the rest of the purchase (the horse leaves the trader, the quest goes on) happens as it does alone.
+// The Kill that follows in the same library instance, while that pulse runs, is passed through the same way.
+enum class HorsePass : uint8_t { No = 0, Replace, Kill };
+inline HorsePass horse_pass(uint8_t role, Kind k, Method m, bool inClosure, bool mirrorTalker, bool joined, bool passInFlight, bool sameParent,
+                            bool on) {
+    if (!on || k != Kind::Function) return HorsePass::No;
+    const bool partners = (role == kRoleHost && inClosure) || (role == kRoleJoiner && joined && mirrorTalker);
+    if (m == Method::PlayerHorse && partners) return HorsePass::Replace;
+    if (m == Method::KillSoul && passInFlight && sameParent) return HorsePass::Kill;
+    return HorsePass::No;
 }
 
 // Gate 1 (the tap) on the joiner: a clock's out-port fire is dropped (I.4); a dialogue node's is recorded (I.1) and runs here too.

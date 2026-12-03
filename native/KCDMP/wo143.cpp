@@ -2,6 +2,8 @@
 // GPLv3 section 7 additional terms: NOTICE. This project's own code only; Kingdom Come: Deliverance II and its
 // content belong to Warhorse Studios and PLAION. Unofficial, free, not affiliated with or endorsed by them.
 #include "wo143.h"
+#include "talk_hold.h"
+#include "carry_out.h"
 #include "wo208.h"
 #include "wo209.h"
 #include "wo209_rules.h"
@@ -477,6 +479,20 @@ const char kOurRequester[] = "KCDMP one-shot";
 
 bool on_request(void* ctx, void* req) {
     c_hooked.fetch_add(1, std::memory_order_relaxed);
+    // WO-221 B (mp_talk_hold): a copy in a conversation with this player -- its own schedule asks nothing of it. The schedule's
+    // state request is refused here, at the function's entry, with the function's own refusal value (the gate answers -1), so the
+    // body's state stays free for the dialogue's own requests (0.65.0: the woken copy's job asked first, failed on a body it does
+    // not move, and the dialogue never got its turn: "the talk that never starts").
+    if ((talkhold::any_held() || carryout::any_woken()) && ctx && req) {   // WO-225 Phase 2: a copy woken for an order too
+        uint64_t w = 0;
+        void* rn = nullptr;
+        char who[200] = "";
+        rd64(static_cast<char*>(ctx) - kObjCtx, kObjWuid, &w);
+        if (w && rd(req, kReqName, &rn) && rn) {
+            rdstr(static_cast<const char*>(rn), who, sizeof who);
+            if (talkhold::refuses_request(w, who) || carryout::refuses_request(w, who)) return true;
+        }
+    }
     const bool wantShots = (g_capture.load(std::memory_order_relaxed) & kBitOneShots) != 0;
     const bool research = g_capLog.load(std::memory_order_relaxed);
     if (!wantShots && !research) return false;
@@ -1195,7 +1211,7 @@ void install() {
     g_tickArmed = g_animArmed && g_ctxPreUpdate && g_execUpdate && g_ctxUpdate;
     if (g_reqChange && g_vftAnimAction) {
         const char* why = nullptr;
-        g_hookArmed = inlinehook::install_gate(g_reqChange, kProReqChange, sizeof kProReqChange, &on_request, &why);
+        g_hookArmed = inlinehook::install_gate_neg(g_reqChange, kProReqChange, sizeof kProReqChange, &on_request, &why);
         if (!g_hookArmed) logf("WO143-BUILD the one-shot capture hook NOT installed: %s", why ? why : "?");
     }
     // the look target: the NPC object's getter at vtbl[0x210] is `lea rax, [rbx + disp]` -- read the disp
@@ -1264,6 +1280,7 @@ uint8_t handle(const uint8_t* body, size_t len, uint8_t* out, size_t cap, size_t
         // ran -- the owner holds the full body while it runs (shot_in_flight); the bench's A.1 copy stays the probe's alone
         const bool shotRequest = body[0] == 4 && wo209::on(wo209rules::kBitShotRequest);
         if (name_at(1, &nm, &at) && wo208::probe_owned_name(nm.c_str()) && !(shotRequest && !wo208::probe_only(hits::eid_of_name(nm.c_str())))) return kRNotArmed;
+        if (!nm.empty() && talkhold::holds_name(nm.c_str(), talkhold::Lane::Rows)) return kRNotArmed;   // WO-221 B: a copy in a conversation is asked for nothing
     }
     switch (body[0]) {
         case 1: {   // Config [capture][apply] -> [armed]

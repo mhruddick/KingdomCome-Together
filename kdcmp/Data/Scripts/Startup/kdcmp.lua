@@ -812,6 +812,10 @@ function KCD2MP_EmitTick()
     pcall(KCD2MP_PollBedNear)       -- WO-39 Phase 8: throttled internally to 1 Hz
     if KCD2MP_QuestProximityTick then pcall(KCD2MP_QuestProximityTick) end  -- WO-94: throttled internally to 1 Hz
     if KCD2MP_W195PollNoise then pcall(KCD2MP_W195PollNoise) end            -- WO-195B: the joiner's noise peak, throttled internally to 5 Hz
+    -- WO-223: the agent's beat stopped for 10 s with the engine's detail radius raised -> the engine's own again
+    if W223 and W223.lodNow and W223.lodBaseM and W223.lodNow ~= W223.lodBaseM and W223.tickAt and (os.clock() - W223.tickAt) > 10.0 then
+        pcall(KCD2MP_W223Reset, "no beat from the agent for 10 s")
+    end
 end
 
 -- intervalMs is optional; the agent passes its configured rate.
@@ -2939,13 +2943,58 @@ TUNE.NPC_NATIVE_BIND_WAIT_S = 1.0 -- a fresh puppet waits this long for its firs
 -- followed a native-to-legacy hand-over by 0.3-6.7 s), not an NPC's own brain.
 TUNE.NPC_NATIVE_UNBIND_HOLD_S = 1.5
 
+-- PR11 patience (2026-11-14, joiner session 21:47-21:53): the heartbeat and the bind's answer reach Lua through the
+-- agent's single pipe lane to the DLL, where background calls wait behind the relay frames' calls (MP-W207-Q
+-- pipe_bg_ms: p50 0.08-0.36 s, p90 2.6-2.9 s, p99 4.9-5.6 s over three sessions). With a 3.0 s limit the heartbeat
+-- went "stale" 9 times in 6 minutes and every one of those unbound EVERY copy at once (60-94 "npc_native ... off tick"
+-- per trip, 573 in all): ~90 NPCs handed to the 50 ms Lua writer with its legacy clips (807 "Animation-queue
+-- overflow" in kcd.log), held still 1.5 s, then bound again and blended back -- the "teleporting, appearing,
+-- disappearing" copies. The DLL was alive all along (no drop, no fault): the answer was late, not missing.
+-- A late bind answer (>3 s) also re-sent the bind, and every re-bind resets the DLL's writer state (rebind=1 lines).
+-- On: stale after 10 s (over the measured p99), a bind re-sent after 8 s. A real loss still fails closed: a broken
+-- pipe stops the heartbeat entirely, and the DLL's own drops still come back at once as a nack.
+-- WO-225: mp_w225_patience off = the original 3.0 s / 3.0 s.
+KCD2MP.npcNativePatience = true
+function KCD2MP_ApplyNativePatience()
+    if KCD2MP.npcNativePatience then
+        TUNE.NPC_NATIVE_STALE_S, TUNE.NPC_NATIVE_RESEND_S = 10.0, 8.0
+    else
+        TUNE.NPC_NATIVE_STALE_S, TUNE.NPC_NATIVE_RESEND_S = 3.0, 3.0
+    end
+end
+KCD2MP_ApplyNativePatience()
+function KCD2MP_SetNativePatience(arg)
+    local s = tostring(arg or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+    if s == "on" or s == "1" or s == "true" then KCD2MP.npcNativePatience = true
+    elseif s == "off" or s == "0" or s == "false" then KCD2MP.npcNativePatience = false
+    elseif s ~= "" and s ~= "%line" and s ~= "nil" then
+        mp_log("mp_w225_patience: expected on|off, got '" .. tostring(arg) .. "'")
+        return false
+    end
+    KCD2MP_ApplyNativePatience()
+    local n = KCD2MP._npcNative
+    mp_log(string.format("PR11-PATIENCE %s stale_s=%.1f resend_s=%.1f | stale_trips=%d late_beats=%d max_gap_s=%.1f",
+        KCD2MP.npcNativePatience and "on" or "off", TUNE.NPC_NATIVE_STALE_S, TUNE.NPC_NATIVE_RESEND_S,
+        n.staleTrips or 0, n.lateBeats or 0, n.maxGap or 0))
+    return true
+end
+
 function KCD2MP_NpcNativeHealthy()
     local n = KCD2MP._npcNative
     -- WO-214 B (one_bind): the agent's heartbeat reaches this file through the game's console, which a busy joiner runs seconds behind --
     -- three seconds without one unbound every puppet ("off tick", 184 in the field) and this file wrote them all itself; ten now
     local staleS = (KCD2MP_W214On and KCD2MP_W214On("one_bind")) and 10.0 or TUNE.NPC_NATIVE_STALE_S
-    return KCD2MP.npcNativeWrite and n.armed and n.on and n.aliveAt ~= nil
-        and (os.clock() - n.aliveAt) < staleS
+    local age = n.aliveAt and (os.clock() - n.aliveAt) or nil
+    local healthy = KCD2MP.npcNativeWrite and n.armed and n.on and age ~= nil
+        and age < staleS
+    -- PR11 patience: say when the heartbeat's age (and nothing else) takes the writer away -- it used to be silent
+    if n.wasHealthy and not healthy and age and age >= staleS then
+        n.staleTrips = (n.staleTrips or 0) + 1
+        mp_log(string.format("PR11-PATIENCE native=stale heartbeat_age_s=%.1f limit_s=%.1f bound=%d trips=%d -- every copy goes back to the Lua writer",
+            age, staleS, n.bound or 0, n.staleTrips))
+    end
+    n.wasHealthy = healthy and true or false
+    return healthy
 end
 
 -- The agent's heartbeat (GameBridge.NativeHeartbeatAsync), once a second while
@@ -2953,6 +3002,17 @@ end
 function KCD2MP_NpcNativeAlive(armed, on, bound, writing)
     local n = KCD2MP._npcNative
     local was = KCD2MP_NpcNativeHealthy()
+    -- PR11 patience: the gap since the last beat (should be ~1 s); one over 3 s is a trip the old limit would have made
+    if n.aliveAt then
+        local gap = os.clock() - n.aliveAt
+        if gap > (n.maxGap or 0) then n.maxGap = gap end
+        if gap > 3.0 then
+            n.lateBeats = (n.lateBeats or 0) + 1
+            mp_log(string.format("PR11-PATIENCE heartbeat late gap_s=%.1f limit_s=%.1f late=%d trips=%d max_gap_s=%.1f%s",
+                gap, TUNE.NPC_NATIVE_STALE_S, n.lateBeats, n.staleTrips or 0, n.maxGap,
+                gap < TUNE.NPC_NATIVE_STALE_S and " -- copies kept bound (the old 3 s limit would have unbound them all)" or ""))
+        end
+    end
     n.aliveAt = os.clock()
     n.armed = (tonumber(armed) or 0) == 1
     n.on = (tonumber(on) or 0) == 1
@@ -3071,6 +3131,7 @@ end
 -- rendered speed, riding, the corpse freeze, labels). A riding, mounted or
 -- frozen ghost is never bound; a one-shot holds the writer for its window.
 TUNE.GHOST_NATIVE_DELAY_MS = 100   -- ~3.5 samples of the ~30 Hz player stream; the ring holds 8
+
 function KCD2MP_GhostNativeSync(id, ghost, want)
     local st = ghost and ghost.istate
     if not st then return end
@@ -3197,12 +3258,33 @@ function KCD2MP_Wo121GaitNative(isAvatar)
 end
 
 -- Stop the Lua loop's clip once, so the engine's Mannequin shows through.
+-- PR11 11 (2026-11-15): StopAnimation(0, 0) empties the skeleton's layer 0 -- the engine's own Mannequin clip with it. A body bound
+-- with no clip of ours (its first bind, a re-bind) lost the animation its scope still runs: the bind pose (a T-pose) until the engine's
+-- next fragment. Now the layer is stopped only when this file itself started a clip on it (st.animTag / st.animLoopName);
+-- WO-225: mp_w225_park off = as 0.63.9.
+KCD2MP.pr11ParkStopAlways = false
 function KCD2MP_Wo121Park(ent, st, who)
     st.w121Parked = true
+    -- PR11 41 (21.11 14:44, 0.65.2): a new puppet is seeded animTag = "idle" without any clip -- every park stopped layer 0 (19 of 19,
+    -- "stop=true"): a seated copy's own SittingIdle lost its clip (the T-pose, 16 s). Only a clip this file really started counts.
+    local ours = st.luaClip == true or st.animLoopName ~= nil
     st.animLoopName = nil
-    local ok = pcall(function() ent:StopAnimation(0, 0) end)
+    st.luaClip = nil
+    local ok = "skipped"
+    if ours or KCD2MP.pr11ParkStopAlways then
+        ok = tostring(pcall(function() ent:StopAnimation(0, 0) end))
+    end
     KCD2MP.w121.parked = KCD2MP.w121.parked + 1
-    mp_log(string.format("WO121-GAIT body=%s lua_clip=parked stop=%s -- the engine's own gait/stance drives it", tostring(who), tostring(ok)))
+    -- WO-225 (the proof's "seat clip stopped by our park"): the body's own animation state when it was parked
+    local state = "?"
+    pcall(function() if ent.actor and ent.actor.GetCurrentAnimationState then state = tostring(ent.actor:GetCurrentAnimationState()) end end)
+    if ok ~= "skipped" and KCD2MP_Pr11SeatState and KCD2MP_Pr11SeatState(state) then KCD2MP.w121.seatStops = (KCD2MP.w121.seatStops or 0) + 1 end
+    mp_log(string.format("WO121-GAIT body=%s lua_clip=parked stop=%s state=%s -- the engine's own gait/stance drives it", tostring(who), ok, state))
+end
+function KCD2MP_SetParkStopAlways(arg)
+    local s = tostring(arg or ""):lower()
+    if s == "on" or s == "1" then KCD2MP.pr11ParkStopAlways = true elseif s == "off" or s == "0" then KCD2MP.pr11ParkStopAlways = false end
+    mp_log("PR11-PARK stop_always=" .. (KCD2MP.pr11ParkStopAlways and "on (as 0.63.9)" or "off (only a clip this file started is stopped)"))
 end
 
 function KCD2MP_NpcNativeCfgEmit()
@@ -3283,6 +3365,21 @@ end
 KCD2MP.npcDetach = true
 KCD2MP._npcDetachStats = { issued = 0, skipped = 0, changed = 0, unchanged = 0 }
 
+KCD2MP.pr11KeepSeat = true
+KCD2MP.pr11NoClipBeforeBind = true   -- PR11 41b
+function KCD2MP_Pr11SeatState(s)
+    s = tostring(s or "")
+    -- WO-225: the seated table loops too (EatingMash and its waiting loop, a tavern guest's calls: 13 copies eating at a table were
+    -- stood up by the reset in the first proof run with only the sit / lie words)
+    return s:find("Sitting", 1, true) ~= nil or s:find("Lying", 1, true) ~= nil or s:find("Snooze", 1, true) ~= nil
+        or s:find("Sleep", 1, true) ~= nil or s:find("SitDown", 1, true) ~= nil or s:find("LieDown", 1, true) ~= nil
+        or s:find("Eating", 1, true) ~= nil or s:find("Guest_", 1, true) ~= nil
+end
+function KCD2MP_SetPr11KeepSeat(arg)
+    local v = tostring(arg or ""):lower()
+    if v == "on" or v == "1" then KCD2MP.pr11KeepSeat = true elseif v == "off" or v == "0" then KCD2MP.pr11KeepSeat = false end
+    mp_log("PR11-41 keep_seat=" .. (KCD2MP.pr11KeepSeat and "on" or "off"))
+end
 function KCD2MP_NpcDetach(name, p, why)
     if not KCD2MP.npcDetach or not p then return end
     local e = nil
@@ -3302,6 +3399,20 @@ function KCD2MP_NpcDetach(name, p, why)
             tostring(name), tostring(why)))
         return
     end
+    -- WO-221 E.2 (mp_cart_seat): a rider of a cart is the cart's child and wears the engine's own "cart" pose tags; the reset below
+    -- clears them ("ForceIdleState clears 'cart' tags") and the copy stands on its seat for the rest of the ride. Not detached.
+    if KCD2MP_W221On and KCD2MP_W221On("cart_seat") then
+        local par = nil
+        if e.GetParent then pcall(function() par = e:GetParent() end) end
+        if par then
+            st.skipped = st.skipped + 1
+            p.detachPending = nil
+            st.onCart = (st.onCart or 0) + 1
+            mp_log(string.format("MP-DETACH npc=%s stance=skipped unstance=skipped result=skipped-on-a-cart changed=0 why=%s parent=%s [n=%d]",
+                tostring(name), tostring(why), tostring(par.class), st.onCart))
+            return
+        end
+    end
     local inDialog = false
     if not pcall(function() if e.human and e.human.IsInDialog then inDialog = e.human:IsInDialog() == true end end) then
         KCD2MP_DialogGuardFailed(name, "detach")
@@ -3319,6 +3430,16 @@ function KCD2MP_NpcDetach(name, p, why)
     p.detachPending = nil
     local before = "?"
     pcall(function() if e.actor and e.actor.GetCurrentAnimationState then before = tostring(e.actor:GetCurrentAnimationState()) end end)
+    -- PR11 41 (21.11 14:30, 0.65.2): ttkc_woman_10 sat on the joiner as on the host; the puppet start's reset stood her up
+    -- ("SittingIdle->MotionIdle") and left her body on the bench -- the T-pose. A copy seated / lying keeps its seat (its own engine's
+    -- loop plays; a loop installed for it plays nothing). WO-225: mp_w225_keep_seat off = as before.
+    if KCD2MP.pr11KeepSeat and KCD2MP_Pr11SeatState(before) then
+        st.skipped = st.skipped + 1
+        st.pr11Seat = (st.pr11Seat or 0) + 1
+        mp_log(string.format("MP-DETACH npc=%s stance=skipped unstance=skipped result=skipped-seated(%s) changed=0 why=%s (PR11 41) [n=%d]",
+            tostring(name), before, tostring(why), st.pr11Seat))
+        return
+    end
     local ok1, err1 = pcall(System.ExecuteCommand, "wh_ai_NPCStateResetElement " .. tostring(name) .. " Stance")
     local ok2, err2 = pcall(System.ExecuteCommand, "wh_ai_NPCStateResetElement " .. tostring(name) .. " Unstance")
     st.issued = st.issued + 1
@@ -4344,6 +4465,8 @@ local function mp_wo102_pause(name, p, why)
     -- WO-137 Phase 4: the copy the local player is talking to runs its own brain
     -- for the conversation (KCD2MP_W137TalkResume); paused again at its end.
     if KCD2MP.w137 and KCD2MP.w137.talking[name] then return end
+    -- PR11 30: nor a copy in a local duel with this player (its own brain fights him here; KCD2MP_Pr11Duel)
+    if KCD2MP._pr11Duel and KCD2MP._pr11Duel[name] then return end
     -- WO-201 B8: nor a scoped twin a conversation of this player still wants (a pending request, WO-170's scene hold, 2 s after its end)
     if KCD2MP_W201TwinWanted and KCD2MP_W201TwinWanted(name, why) then return end
     -- WO-151 3.4: nor a copy the scene guard resumed for a scene's end positioning (until the release).
@@ -4407,6 +4530,120 @@ local function mp_wo102_resume(name, why)
     if KCD2MP_W190CopyLook then pcall(KCD2MP_W190CopyLook, name, true, "resume") end   -- WO-190 A3: its own look again
     mp_auth_log(name, "resume", "?", why, os.clock() - at)
     mp_pause_log(name, "resume", exec, why, "?", os.clock() - at)
+end
+
+-- PR11 30 (joiner): the local duel. A copy whose host NPC fights only this player runs its OWN brain here for the fight -- its moves,
+-- swings, blocks and reactions are this game's own, against this player, with no stream lag (the DLL stops writing its position and
+-- installing the host's animations while the duel lasts; its health and death still come from the host). The DLL asks (op 140 kinds
+-- 2 / 3) through the agent; the end pauses the brain again and the stream takes the body back.
+KCD2MP._pr11Duel = KCD2MP._pr11Duel or {}
+KCD2MP._pr11DuelStats = KCD2MP._pr11DuelStats or { starts = 0, ends = 0 }
+
+-- PR11 37: does this player hold a weapon (anything in a hand but a light)? Told to the agent on a change; the DLL gives a duel copy's
+-- brain the game's combat_forceArmed while he does (fists against bare hands stay the vanilla fistfight).
+KCD2MP._pr11Armed = nil
+KCD2MP._pr11ArmedAt = 0
+function KCD2MP_Pr11ArmedTick()
+    if not (player and player.human) then return end
+    local now = os.clock()
+    if now - (KCD2MP._pr11ArmedAt or 0) < 0.25 then return end
+    KCD2MP._pr11ArmedAt = now
+    local w = KCD2MP.w136
+    if not (w and w.handClass) then return end
+    local armed, held = false, "-"
+    for _, h in ipairs({ 0, 1 }) do
+        local c = w.handClass(player, h)
+        local light = c and ((w.TORCHES and w.TORCHES[c]) or (KCD2MP.w144 and KCD2MP.w144.LIGHTS and KCD2MP.w144.LIGHTS[c]))
+        if c and not light then armed = true; held = string.sub(c, 1, 8) end
+    end
+    if armed ~= KCD2MP._pr11Armed then
+        KCD2MP._pr11Armed = armed
+        mp_log(string.format("PR11-37 this player %s (%s)", armed and "holds a weapon" or "holds no weapon", held))
+        KCD2MP_EmitEvent("pr11_armed", armed and "1" or "0")
+    end
+end
+
+-- PR11 32 (host): an NPC of this world a partner's local duel drives -- ONE brain, his copy's: here the agent binds it to the native
+-- writer (his copy's place, 30 times a second) and the DLL gives it his copy's guard and moves (wo208.cpp PR11 32); its own brain is never
+-- paused (target, weapon, senses stay), only its combat automation is off. This table is the log's only (30f's nudge is gone).
+KCD2MP._pr11HostDuel = KCD2MP._pr11HostDuel or {}
+function KCD2MP_Pr11HostDuel(name, on, x, y, z)
+    name = tostring(name)
+    if not string.find(name, "^[%w_]+$") then return false end
+    on = tonumber(on) == 1
+    local e = nil
+    pcall(function() e = System.GetEntityByName(name) end)
+    if on then
+        if KCD2MP._pr11HostDuel[name] then return true end
+        if not e then mp_log("PR11-30 host duel npc=" .. name .. ": no such entity here"); return false end
+        local hexid = string.match(tostring(e.id), "(%x+)%s*$")
+        if not hexid then return false end
+        local wuid = "0"
+        pcall(function() if e.soul and e.soul.GetId then wuid = string.match(tostring(e.soul:GetId()), "(%x+)%s*$") or "0" end end)
+        -- PR11 32: the host's brain stays ON (30f's lesson: paused, it lost its target and weapon); its automation is off in the DLL and
+        -- it shows the partner copy's moves -- one fight, the same on both screens
+        KCD2MP._pr11HostDuel[name] = os.clock()
+        mp_log(string.format("PR11-32 host duel start npc=%s -- the partner's copy's brain fights; this NPC shows its moves, guard and place", name))
+    else
+        local at = KCD2MP._pr11HostDuel[name]
+        if not at then return true end
+        KCD2MP._pr11HostDuel[name] = nil
+        mp_log(string.format("PR11-32 host duel end npc=%s after %.1f s -- its own brain again", name, os.clock() - at))
+    end
+    return true
+end
+-- PR11 30f: the partner's duel copy is at x,y,z -- this host NPC (brain on) is put there when it has drifted over 2.5 m from it (at most once
+-- in 2 s; never while it is dead or carried), so both screens show the fight in one place
+KCD2MP._pr11NudgeAt = KCD2MP._pr11NudgeAt or {}
+KCD2MP._pr11Nudges = KCD2MP._pr11Nudges or 0
+function KCD2MP_Pr11HostNudge(name, x, y, z)
+    name = tostring(name)
+    x, y, z = tonumber(x), tonumber(y), tonumber(z)
+    if not (x and y and z) or not KCD2MP._pr11HostDuel[name] then return false end
+    local now = os.clock()
+    if now - (KCD2MP._pr11NudgeAt[name] or -1e9) < 2.0 then return false end
+    local e = nil
+    pcall(function() e = System.GetEntityByName(name) end)
+    if not e then return false end
+    local dead = false
+    pcall(function() dead = (e.IsDead and e:IsDead()) or (e.soul and e.soul.IsDead and e.soul:IsDead()) or false end)
+    if dead then return false end
+    local p = nil
+    pcall(function() p = e:GetWorldPos() end)
+    if not p then return false end
+    local dx, dy = (p.x or 0) - x, (p.y or 0) - y
+    local d = math.sqrt(dx * dx + dy * dy)
+    if d < 2.5 or d > 30 or math.abs((p.z or z) - z) > 3 then return false end
+    KCD2MP._pr11NudgeAt[name] = now
+    KCD2MP._pr11Nudges = KCD2MP._pr11Nudges + 1
+    pcall(function() e:SetWorldPos({ x = x, y = y, z = z }) end)
+    if KCD2MP._pr11Nudges <= 40 or KCD2MP._pr11Nudges % 50 == 0 then
+        mp_log(string.format("PR11-30 host nudge npc=%s %.1f m from the partner's copy -> put there [n=%d]", name, d, KCD2MP._pr11Nudges))
+    end
+    return true
+end
+function KCD2MP_Pr11Duel(name, on, why)
+    name = tostring(name)
+    if not string.find(name, "^[%w_]+$") then return false end
+    on = tonumber(on) == 1
+    if on then
+        if KCD2MP._pr11Duel[name] then return true end
+        KCD2MP._pr11Duel[name] = os.clock()
+        KCD2MP._pr11DuelStats.starts = KCD2MP._pr11DuelStats.starts + 1
+        if KCD2MP._npcPaused[name] then mp_wo102_resume(name, "pr11-duel")
+        else pcall(System.ExecuteCommand, "wh_ai_ResumeNPC " .. name) end
+        mp_log(string.format("PR11-30 duel start npc=%s -- its own brain fights this player here (%s) [n=%d]", name, tostring(why), KCD2MP._pr11DuelStats.starts))
+    else
+        local at = KCD2MP._pr11Duel[name]
+        if not at then return true end
+        KCD2MP._pr11Duel[name] = nil
+        KCD2MP._pr11DuelStats.ends = KCD2MP._pr11DuelStats.ends + 1
+        local p = KCD2MP.npcPuppets and KCD2MP.npcPuppets[name]
+        if p then mp_wo102_pause(name, p, "pr11-duel-end") else pcall(System.ExecuteCommand, "wh_ai_PauseNPC " .. name) end
+        mp_log(string.format("PR11-30 duel end npc=%s after %.1f s (%s) -- paused again, the stream takes it back [n=%d]", name, os.clock() - at,
+            tostring(why), KCD2MP._pr11DuelStats.ends))
+    end
+    return true
 end
 
 -- WO-108 s3.5: the release used when WRITES STOP (silence). The pause is held
@@ -7547,6 +7784,9 @@ function KCD2MP_W137Session(host, joiner, active)
         if active and (host or joiner) and KCD2MP_W167FtListen then pcall(KCD2MP_W167FtListen) end   -- WO-167 FT1/FT2: the map's picks
     end
     pcall(KCD2MP_W160OwnHorseTick)   -- WO-160 6: a joiner's own horse is told to the host
+    if host and active and KCD2MP_W221CallTick then pcall(KCD2MP_W221CallTick) end   -- WO-221 D.2: a called horse on its way
+    if host and active and KCD2MP_W221HostBagsTick then pcall(KCD2MP_W221HostBagsTick) end   -- WO-221 D.4: a joiner's horse carries what his copy carries
+    if joiner and active and KCD2MP_W221BagsTick then pcall(KCD2MP_W221BagBaseRetry); pcall(KCD2MP_W221BagsTick) end   -- WO-221 D.4: the owner's copy speaks
 end
 
 -- The 8 ms draw loop: the agent went away without telling (a crash) -> give back.
@@ -7664,7 +7904,11 @@ function KCD2MP_W137TalkResume(name, via)
     w.talking[name] = t
     KCD2MP_EmitEvent("w164_talk", "ask " .. name .. " " .. tostring(via) .. " " .. (wasPaused and "1" or "0"))   -- WO-164 T0
     if KCD2MP_W157TalkFree then KCD2MP_W157TalkFree(name) end   -- WO-157 3b.4: the copy free to talk (and to trade)
-    if wasPaused then mp_wo102_resume(name, "w137-talk") end
+    if wasPaused then
+        -- WO-221 B (mp_talk_hold): woken once the DLL holds its schedule
+        if KCD2MP_W221On and KCD2MP_W221On("talk_hold") and KCD2MP_W221ResumeHeld then KCD2MP_W221ResumeHeld(name)
+        else mp_wo102_resume(name, "w137-talk") end
+    end
     w.stats.talks = w.stats.talks + 1
     -- WO-144 1.3: nothing is held on the key press. The host holds its NPC only once this
     -- conversation has really started (KCD2MP_W137TalkAttempt, the engine's own start line):
@@ -9816,6 +10060,7 @@ end
 SCRATCH.NPCPUPPETTICK_PPOS_SCRATCH = {}
 SCRATCH.NPCPUPPETTICK_AP_SCRATCH   = {}
 function KCD2MP_NpcPuppetTick(arg, gen)
+    if KCD2MP_W221WheelsTick then pcall(KCD2MP_W221WheelsTick) end   -- WO-221 E.2: the carts' wheels (50 ms)
     -- WO-84: absorb the orphan of a generation that stopped ITSELF.
     --
     -- This tick reschedules its successor at the TOP (below) and may decide at
@@ -10077,10 +10322,33 @@ function KCD2MP_NpcPuppetTick(arg, gen)
                 W214.pendingWeapon[name] = nil
                 pcall(KCD2MP_W167Weapon, name, pc, "hands214")
             end
+            -- PR11 31 (joiner, 17.11 15:30: the duel's resumed brain swapped the host NPC's weapon WO-167 had put in the copy's hand for
+            -- its own -- "Changing weapon for SpawnedEnemy_001", long_sword_common): in a local duel the host NPC's weapon is checked once
+            -- a second and put back in the hand when neither hand holds it
+            -- PR11 31b (19.11 14:37): OFF -- handClass reads nil/nil on a brained copy, so this re-drew every ~4 s, the brain swapped back
+            -- (20x WeaponChanged in one duel) and never attacked; the 17.11 duel without it had Attack 4, HitTarget 3, PerfectBlock 2
+            if false and KCD2MP._pr11Duel and KCD2MP._pr11Duel[name] and e.human and now - (p.pr11WeapAt or 0) >= 1.0 then
+                p.pr11WeapAt = now
+                local ws = KCD2MP.w167 and KCD2MP.w167.combat and KCD2MP.w167.combat.weap[name]
+                local want = ws and ws.cls
+                if want and want ~= "?" and want ~= "-" then
+                    local h0, h1 = KCD2MP.w136.handClass(e, 0), KCD2MP.w136.handClass(e, 1)
+                    if h0 ~= want and h1 ~= want then
+                        ws.drawn = false
+                        local ok = KCD2MP_W167Weapon(name, want, "pr11-duel")
+                        p.pr11WeapFixes = (p.pr11WeapFixes or 0) + 1
+                        if p.pr11WeapFixes <= 10 or p.pr11WeapFixes % 20 == 0 then
+                            mp_log(string.format("PR11-31 duel weapon npc=%s held %s/%s, not the host's %s -> drawn again ok=%s [n=%d]", name,
+                                tostring(h0), tostring(h1), string.sub(want, 1, 8), tostring(ok), p.pr11WeapFixes))
+                        end
+                    end
+                end
+            end
             -- WO-40 Phase 6: the authority's weapon state, applied on the
             -- transition (the same DrawWeapon/HolsterWeapon calls the ghost
             -- path live-verified in WO-39).
-            if (p.drawn or false) ~= (p.appliedDrawn or false) and not (KCD2MP_W167WeaponHeld and KCD2MP_W167WeaponHeld(name, now)) then
+            if (p.drawn or false) ~= (p.appliedDrawn or false) and not (KCD2MP_W167WeaponHeld and KCD2MP_W167WeaponHeld(name, now))
+                and not (KCD2MP._pr11Duel and KCD2MP._pr11Duel[name]) then   -- PR11 31: in a duel its own brain draws and sheathes
                 p.appliedDrawn = p.drawn or false
                 if e.human then
                     if p.drawn then mp_npc_draw(name, e)
@@ -10562,9 +10830,32 @@ function KCD2MP_NpcPuppetTick(arg, gen)
                     if cIdle then tag, anim = "combatidle", cIdle end
                 end
             end
+            -- WO-221 E.2 (mp_cart_seat): a body that sits on a cart (it is the cart's child) keeps the animation its seat gives it --
+            -- no clip of this loop (the cart's own speed read as "sprint"), no stop of its layer. Asked once a second per puppet.
+            if KCD2MP_W221On and KCD2MP_W221On("cart_seat") and e.GetParent then
+                if (now - (p.w221ParAt or -1e9)) > 1.0 then
+                    p.w221ParAt = now
+                    local par = nil
+                    pcall(function() par = e:GetParent() end)
+                    if par and not p.w221OnCart then
+                        KCD2MP.w221CartRiders = (KCD2MP.w221CartRiders or 0) + 1
+                        mp_log(string.format("WO221-CART rider=%s sits on a cart (%s): its seat's animation is left alone [n=%d]", name, tostring(par.class), KCD2MP.w221CartRiders))
+                    end
+                    p.w221OnCart = par ~= nil
+                end
+                if p.w221OnCart then return end
+            end
             -- WO-121: a native-written copy gets the engine's own gait
             -- (SetPseudoSpeed every frame from its rendered speed); the clip
             -- below would sit on top of it. Horses stay on their clips.
+            -- PR11 41b (21.11 15:12): the first tick after the puppet start (the native bind asked, its answer not back yet) started a
+            -- clip of ours ("NPC-SYNC anim ttkc_woman_10 -> sprint", 0.75 s before "native=bound"), and the park then stopped layer 0 --
+            -- the engine's own seat / bed clip with it (20 of 20 "stop=true"). While the bind is asked, no clip of ours is started.
+            if KCD2MP.pr11NoClipBeforeBind and p.nativeSent and not p.nativeOwned and not p.luaClip and tostring(e.class or "") ~= "Horse"
+               and KCD2MP_Wo121GaitNative(false) then
+                KCD2MP.pr11ClipHeld = (KCD2MP.pr11ClipHeld or 0) + 1
+                return
+            end
             if p.nativeOwned and tostring(e.class or "") ~= "Horse" and KCD2MP_Wo121GaitNative(false) then
                 if not p.w121Parked then KCD2MP_Wo121Park(e, p, name) end
                 return
@@ -10587,9 +10878,25 @@ function KCD2MP_NpcPuppetTick(arg, gen)
                 tag, anim = p.animTag, p.animClip or anim
                 W214.animHeld = (W214.animHeld or 0) + 1
             end
+            -- WO-225 (PR11 41b's rule, widened): a copy its own engine has in a seat or bed state gets no clip of ours on that layer -- a
+            -- clip of ours there is what the park later stopped, the engine's seat clip with it (97 seat clips stopped in the first proof
+            -- run, every one under a clip of ours started on the seated body). Looked at twice a second per copy.
+            if KCD2MP.pr11NoClipBeforeBind and tostring(e.class or "") ~= "Horse" then
+                if (now - (p.w225SeatAt or -1e9)) > 0.5 then
+                    p.w225SeatAt = now
+                    local st = nil
+                    pcall(function() if e.actor and e.actor.GetCurrentAnimationState then st = tostring(e.actor:GetCurrentAnimationState()) end end)
+                    p.w225Seated = st ~= nil and KCD2MP_Pr11SeatState(st)
+                end
+                if p.w225Seated then
+                    KCD2MP.w225SeatClipHeld = (KCD2MP.w225SeatClipHeld or 0) + 1
+                    return
+                end
+            end
             if p.animTag ~= tag or (now - (p.animRefreshAt or 0)) > 1.0 then
                 p.animRefreshAt = now
                 pcall(function() e:StartAnimation(0, anim, 0, 0.15, 1.0, true) end)
+                p.luaClip = true   -- PR11 41: a clip of ours is on layer 0
                 p.animClip = anim   -- WO-214 C.3: the clip of the held tag
                 if p.animTag ~= tag then
                     p.animTag, p.animTagAt = tag, now
@@ -13180,6 +13487,7 @@ function KCD2MP_InterpTick(arg, gen)
         end
         if KCD2MP.ghostChainFix then return end   -- the stale chain stops rescheduling and dies here
     end
+    if KCD2MP_W223HoldTick then pcall(KCD2MP_W223HoldTick) end   -- WO-223: the next hold of each planned NPC, as the last one ends
     if arg ~= "ext" then
         Script.SetTimer(20, function() KCD2MP_InterpTick(nil, gen) end)  -- reschedule FIRST: crash-safe, tick never stops
         -- Only a scheduled fire counts as the chain being alive. A pumped call
@@ -13757,6 +14065,7 @@ function KCD2MP_InterpTick(arg, gen)
             end
             pcall(KCD2MP_W136RideTick)    -- WO-136 Phase 3: the rider owns the horse
             pcall(KCD2MP_W136TorchTick)   -- WO-136 Phase 5: the torch in hand
+            pcall(KCD2MP_Pr11ArmedTick)   -- PR11 37: a weapon in hand (a duel NPC fights armed)
             pcall(KCD2MP_W148Tick)        -- WO-148: this player's own carry (a body, a sack)
         end
     end
@@ -16503,7 +16812,26 @@ local function mp_item_inv_counts()
         end
         counts = c
     end)
-    return counts
+    -- WO-221 E.3 (mp_horse_drop): an item dropped out of this player's own horse's inventory left no trace here -- the detector
+    -- below wants the class's count to have gone DOWN, and it counted the player's own inventory only (the testers: the item lay on
+    -- the ground for the one who dropped it and for nobody else). The horse's inventory counts too: a move between the two leaves the
+    -- sum as it was, a drop out of either lowers it. The horse coming or going (it streams) is a baseline tick, never a drop.
+    local horseKey = "-"
+    if counts and KCD2MP_W221On and KCD2MP_W221On("horse_drop") then
+        pcall(function()
+            if not (player.player and player.player.GetHorseId) then return end
+            local hid = player.player:GetHorseId()
+            local h = hid and hid ~= 0 and System.GetEntity(hid) or nil
+            if not (h and h.class == "Horse" and h.inventory) then return end
+            local t = h.inventory:GetInventoryTable()
+            for i = 1, #t do
+                local it = ItemManager.GetItem(t[i])
+                if it and it.class then counts[it.class] = (counts[it.class] or 0) + (it.amount or 1) end
+            end
+            horseKey = tostring(h.id)
+        end)
+    end
+    return counts, horseKey
 end
 
 local function mp_item_tracked_count()
@@ -16654,8 +16982,9 @@ end
 
 local function mp_item_detect(pp)
     pcall(mp_item_install_pickup)
-    local counts = mp_item_inv_counts()
+    local counts, horseKey = mp_item_inv_counts()
     local prev = KCD2MP._itemInvCounts
+    if horseKey ~= (KCD2MP._itemHorseKey or "-") then prev = nil; KCD2MP._itemHorseKey = horseKey end   -- WO-221 E.3: a baseline tick
     if counts then KCD2MP._itemInvCounts = counts end
     local ents = System.GetEntitiesInSphere(pp, KCD2MP.itemSync.dropRadius) or {}
     for _, e in ipairs(ents) do
@@ -22358,7 +22687,11 @@ KCD2MP.w160.horseStats = KCD2MP.w160.horseStats or { told = 0, marked = 0, fetch
 function KCD2MP_W160OwnHorseTick()
     local w = KCD2MP.w160
     if not w.horseFetch then return end
-    if not (KCD2MP.w137 and KCD2MP.w137.joiner and KCD2MP.w137.active) then return end
+    if not (KCD2MP.w137 and KCD2MP.w137.joiner and KCD2MP.w137.active) then
+        if W221 and W221.horse then W221.horse.mine = nil; W221.horse.seen = nil end   -- WO-221 D.1: a new join starts from the host's record
+        w.ownHorse.name = nil
+        return
+    end
     local o = w.ownHorse
     local now = os.clock()
     if (now - o.at) < 5.0 then return end
@@ -22394,6 +22727,35 @@ function KCD2MP_W160OwnHorseTick()
     end
     local okName = name and (KCD2MP_M3IsHorseName and KCD2MP_M3IsHorseName(name) or (string.find(name, "^[%w_]+$") and not string.find(name, "^kcd2mp_")))
     if not okName then name = nil end
+    -- WO-221 D.1 (opt-in only when mp_own_horse is enabled; M3 is primary on this fork)
+    if KCD2MP_W221On and KCD2MP_W221On("own_horse") and W221 and W221.horse then
+        if name == o.name then
+            if KCD2MP_W221HorseKeep then o.name = KCD2MP_W221HorseKeep(name, o.changedAt) end
+            if W221.horse.mine ~= nil then W221.horse.seen = true end
+            return
+        end
+        if W221.horse.mine == nil then
+            if (now - (W221.horse.askedAt or -1e9)) >= 3.0 then
+                W221.horse.askedAt = now
+                W221.horse.asks = (W221.horse.asks or 0) + 1
+                KCD2MP_EmitEvent("w221_horseask", name or "-")
+            end
+            return
+        end
+        if not W221.horse.seen then
+            W221.horse.seen = true
+            o.name = name
+            o.changedAt = -1e9
+            if KCD2MP_W221HorseKeep then o.name = KCD2MP_W221HorseKeep(name, o.changedAt) end
+            return
+        end
+        o.name = name
+        o.changedAt = now
+        if not name then return end
+        KCD2MP.w160.horseStats.told = KCD2MP.w160.horseStats.told + 1
+        KCD2MP_EmitEvent("w160_ownhorse", name)
+        return
+    end
     if not name then
         -- C2: an unstreamed layer returns GetHorseId() == 0 or GetEntity(id) == nil; never wipe a known ownHorse unless loaded and dead.
         if o.name then
@@ -22698,6 +23060,11 @@ function KCD2MP_W164Frame()
                and not (KCD2MP_W167RetryHeld and KCD2MP_W167RetryHeld(name, t)) then   -- WO-167 T1: never within 3 s of a dialogue's end
                 KCD2MP_W164Retry(name, t)
             end
+            -- WO-221 B (mp_talk_force): the retry was not taken either -> the conversation is forced, once
+            if t.w164Retried and not t.started and not t.sawDialog and not t.w221Forced and (now - t.since) > W164_RETRY_S
+               and t.via ~= "request-fallback" and t.via ~= "forced" and KCD2MP_W221TalkForce then
+                KCD2MP_W221TalkForce(name, t)
+            end
         end
     end
     if KCD2MP_W167FocusTick then pcall(KCD2MP_W167FocusTick, now) end   -- WO-167 T3: the copy stood in front of (NOHOOK)
@@ -22986,10 +23353,15 @@ function KCD2MP_W166TalkPress(npc, user, slot, orig, via)
     pcall(function() KCD2MP_W164NotePress(name, orig, npc, user, slot) end)
     w.talk.stats.resumeFirst = w.talk.stats.resumeFirst + 1
     mp_log(string.format("WO166-TALK resume-first npc=%s via=%s delay_ms=%d -- the copy is resumed before the request is made", name, tostring(via), W166_RESUME_DELAY_MS))
-    Script.SetTimer(W166_RESUME_DELAY_MS, function()
+    local tries = 0
+    local function press()
+        -- WO-221 B: the press waits for the copy to be woken (it is woken once the DLL holds its schedule), then the usual delay
+        tries = tries + 1
+        if tries <= 4 and KCD2MP_W221ResumePending and KCD2MP_W221ResumePending(name) then Script.SetTimer(150, press); return end
         local ok, err = pcall(orig, npc, user, slot)
         if not ok then mp_log("WO166-TALK resume-first npc=" .. name .. " press failed: " .. tostring(err)) end
-    end)
+    end
+    Script.SetTimer(W166_RESUME_DELAY_MS, press)
     return true
 end
 
@@ -25412,7 +25784,9 @@ function KCD2MP_W167StandInSpawned(name, e)
 end
 
 -- C2: the host's NPC holds `cls` (an item class; "?" = a weapon whose class is not known here; "-" = nothing in its hand).
-function KCD2MP_W167Weapon(name, cls, why)
+-- WO-224: `left` = the host NPC's left-hand thing. PR11 33b: `force` = told again even when C2 believes it holds it already (a duel copy's own brain took it away: its resumed brain went
+-- for its fists, and the weapon came back only with the next engage, 12 s later)
+function KCD2MP_W167Weapon(name, cls, why, left, force)
     local W = KCD2MP.w167
     if not W.copyWeapons or W.faults.off["copy-weapons"] then return false end   -- a fault keeps it off for the session
     name, cls = tostring(name or ""), tostring(cls or "?")
@@ -25428,14 +25802,17 @@ function KCD2MP_W167Weapon(name, cls, why)
         return false
     end
     if W214 and W214.pendingWeapon then W214.pendingWeapon[name] = nil end
+    -- PR11 35: in a local duel only the duel's own (forced) draws reach the copy -- the host NPC's rows there are its replay of this copy
+    if not force and KCD2MP._pr11Duel and KCD2MP._pr11Duel[name] then return true end
     if KCD2MP_W201InvBusy and KCD2MP_W201InvBusy(e) then   -- WO-201 B5: a screen is open on this copy's inventory
-        return KCD2MP_W201InvDefer("w167-weapon", name, "the host NPC's weapon", function() KCD2MP_W167Weapon(name, cls, why) end)
+        return KCD2MP_W201InvDefer("w167-weapon", name, "the host NPC's weapon", function() KCD2MP_W167Weapon(name, cls, why, left, force) end)
     end
     local C = W.combat
     local st = C.weap[name] or {}
     -- a new body under this name (re-spawned, re-streamed) or a new puppet record: what the old one held means nothing for it
     if (st.eid ~= nil and st.eid ~= e.id) or (st.p ~= nil and st.p ~= p) then st = {} end
     st.eid, st.p = e.id, p
+    if force then st.drawn = nil end   -- PR11 33b
     C.weap[name] = st
     local now = os.clock()
     st.at = now   -- the hand is C2's now: the stream's drawn flag and the old re-assert leave this copy alone for a while
@@ -25467,6 +25844,19 @@ function KCD2MP_W167Weapon(name, cls, why)
     local want = (cls ~= "?") and cls or st.cls
     if want and KCD2MP.w144.LIGHTS[want] and W190 and W190.on.copy_weapon_hold then want = nil end
     if st.drawn == true and (cls == "?" or st.cls == cls) then return true end   -- held already: never asserted again
+    -- WO-224 A: the host's NPC CHANGED its weapon in the fight (the game's own: a second weapon drawn). The copy still holds the
+    -- first one. The new one is drawn over it, at once (not animated: the host's NPC holds it already), and the old one STAYS in
+    -- the hand until the new one is there -- a weapon the copy did not own is created first and is in no hand for up to 3.6 s
+    -- (measured twice: its model loads), and a copy with its old weapon put away first fought those seconds bare-handed: no
+    -- clinch row, a 0.8 m reach. The copy's combat weapon class is the DLL's to keep right (wo224.cpp: the engine's own refresh
+    -- whenever its hands and its combat model differ); the check below puts the old weapon away once the new one is held.
+    local swapped, oldCls = false, nil
+    if W224 and KCD2MP_W224On("w224_clinch") and st.drawn == true and st.cls and want and want ~= "?" and st.cls ~= want then
+        swapped, oldCls = true, st.cls
+        W224.weaponSwaps = (W224.weaponSwaps or 0) + 1
+        mp_log(string.format("W224-WEAPON npc=%s the host's NPC changed its weapon %s -> %s: the new one is drawn over the old, which stays in the hand until it is there (why=%s, #%d)",
+            name, string.sub(st.cls, 1, 8), string.sub(want, 1, 8), tostring(why), W224.weaponSwaps))
+    end
     local item, owned = nil, "unknown"
     if want and want ~= "?" and want ~= "-" and e.inventory and type(e.inventory.FindItem) == "function" then
         pcall(function() item = e.inventory:FindItem(want) end)
@@ -25479,7 +25869,11 @@ function KCD2MP_W167Weapon(name, cls, why)
     end
     local how = "own"
     if item and e.human and type(e.human.DrawFromInventory) == "function" then
-        if KCD2MP.w167.try("c2-draw", "copy-weapons", function() e.human:DrawFromInventory(item, 0, true) end) then how = "this-class" end
+        -- WO-224 A: a weapon CHANGED in the fight is in the copy's hand at once (the draw's third argument is "animate"): the host's
+        -- NPC holds it already when its hand's word comes, and for the length of a holster and a draw (2-4 s, measured) the copy read
+        -- unarmed while the host's NPC fought armed -- every grab of that time was refused on the joiner's screen
+        local animate = not swapped
+        if KCD2MP.w167.try("c2-draw", "copy-weapons", function() e.human:DrawFromInventory(item, 0, animate) end) then how = swapped and "this-class-at-once" or "this-class" end
     end
     if how == "own" then mp_npc_draw(name, e) end
     st.drawn = true
@@ -25488,6 +25882,55 @@ function KCD2MP_W167Weapon(name, cls, why)
     C.stats.drawn = C.stats.drawn + 1
     mp_log(string.format("WO167-WEAPON npc=%s hand=%s owned=%s drawn=%s why=%s -- the host's NPC holds a weapon: this copy holds it too, once",
         name, (want and want ~= "?") and string.sub(want, 1, 8) or "?", owned, how, tostring(why)))
+    -- WO-224 A: the draw is checked, not believed. A copy that stood up from a meal or from work into the fight still had that thing
+    -- in its hand (the host's NPC had put it down): the weapon's draw "succeeded" and the copy's combat actor read bare hands -- its
+    -- reach 0.8 m, and no clinch row, so the host's grabs with that bandit did not show (a7: 36 starts refused, weapon class 12
+    -- against the host NPC's 5). 0.9 s after the draw: whatever is in the copy's hands that the host's NPC does not hold (its weapon,
+    -- its left hand's thing) goes back into the inventory (never dropped), and when the weapon is not in a hand it is drawn again and
+    -- looked at again, up to six times (a weapon the copy did not own is created first and is in no hand for up to 3.6 s).
+    if W224 and (KCD2MP_W224On("w224_clinch") or KCD2MP_W224On("w224_clinch_log")) and want and want ~= "?" and type(Script) == "table" and type(Script.SetTimer) == "function" then
+        local hostLeft = (left ~= nil and tostring(left) ~= "-" and tostring(left) ~= "") and tostring(left) or nil
+        local round = 0
+        local check
+        check = function()
+            round = round + 1
+            local e2, st2 = nil, KCD2MP.w167.combat.weap[name]
+            pcall(function() e2 = System.GetEntityByName(name) end)
+            if not (e2 and e2.human and st2 and st2.drawn == true and st2.cls == want) then return end
+            local h0, h1 = KCD2MP.w136.handClass(e2, 0), KCD2MP.w136.handClass(e2, 1)
+            local held = (h0 == want) or (h1 == want)
+            local put = 0
+            if KCD2MP_W224On("w224_clinch") and type(e2.human.HolsterToInventory) == "function" then
+                for h, c in pairs({ [0] = h0, [1] = h1 }) do
+                    -- (the weapon it held before a change stays until the new one is in a hand)
+                    if c and c ~= want and c ~= hostLeft and (held or c ~= oldCls) then
+                        pcall(function() e2.human:HolsterToInventory(h, false) end)
+                        put = put + 1
+                    end
+                end
+                if not held and e2.inventory and type(e2.inventory.FindItem) == "function" and type(e2.human.DrawFromInventory) == "function" then
+                    local it = nil
+                    pcall(function() it = e2.inventory:FindItem(want) end)
+                    if it then pcall(function() e2.human:DrawFromInventory(it, 0, false) end) end   -- at once: it should be held already
+                end
+            end
+            W224.weaponChecks = (W224.weaponChecks or 0) + 1
+            if (not held) or put > 0 then W224.weaponFixes = (W224.weaponFixes or 0) + 1 end
+            -- the engine's combat reads a body's weapon class from its combat model, not from its hands: the DLL asks the engine's own
+            -- refresh when the two differ (wo224.cpp, op 227)
+            if KCD2MP_W224On("w224_clinch") then KCD2MP_EmitEvent("w224_weapon", name) end
+            if W224.weaponChecks <= 40 or (not held) or put > 0 or round > 1 then
+                mp_log(string.format("W224-WEAPON npc=%s 0.9 s after the draw of %s (look %d): hand0=%s hand1=%s (the host's left hand: %s) -> %s (checks %d, fixed %d)", name,
+                    string.sub(want, 1, 8), round, h0 and string.sub(tostring(h0), 1, 8) or "-", h1 and string.sub(tostring(h1), 1, 8) or "-",
+                    hostLeft and string.sub(hostLeft, 1, 8) or "-",
+                    held and (put > 0 and (put .. " other thing(s) put away") or "held") or ("NOT in a hand: " .. put .. " thing(s) put away, drawn again"),
+                    W224.weaponChecks, W224.weaponFixes or 0))
+            end
+            -- not held, or something was put away: looked at again (a created weapon's model loads for up to 3.6 s)
+            if ((not held) or put > 0) and round < 6 and KCD2MP_W224On("w224_clinch") then Script.SetTimer(900, check) end
+        end
+        Script.SetTimer(900, check)
+    end
     if why == "hands214" then mp_log(string.format("WO214-DRAW npc=%s played how=%s hand=%s", name, how, (want and want ~= "?") and string.sub(want, 1, 8) or "?")) end
     return true
 end
@@ -26525,6 +26968,8 @@ function KCD2MP_W160Whistle(src)
     if KCD2MP_M3HostWhistle then return KCD2MP_M3HostWhistle(src) end
     local w = KCD2MP.w160
     if not w.horseFetch then return false end
+    -- WO-221 D.2 (mp_own_horse): the horse comes by its own movement (KCD2MP_W221Call); the placement below is 0.65.0's
+    if KCD2MP_W221On and KCD2MP_W221On("own_horse") and KCD2MP_W221Call then return KCD2MP_W221Call(src) end
     src = tostring(src)
     local name = w.peerHorses[src]
     if not name then return false end
@@ -29870,6 +30315,9 @@ do
         local key = M.KEY_NAMES[M.menuKey] or "Insert"
         System.DrawText(x, y, "Kingdom Come: Together -- mod menu (" .. key .. " to close)", L.title)
         y = y + L.line + 6
+        -- WO-224 C: every build says whether it is the project's own (the agent's offline check of the build's signature). Never hidden.
+        System.DrawText(x, y, KCD2MP_W224OfficialText and KCD2MP_W224OfficialText() or "Unofficial build -- Impatient Fork (not made by Kingdom Come: Together)", L.small)
+        y = y + L.line
         if M.clean then
             System.DrawText(x, y, "Clean screen is ON: the mod shows nothing else.", L.row)
             y = y + L.line
@@ -30534,6 +30982,9 @@ local ok, err = pcall(function()
     -- WO-118 build marker: every new default on one line. The DLL logs its own
     -- WO118-NATIVE line (armed, or DISARMED with the anchor that failed) in
     -- kcdmp-native.log. Missing = stale pak (memory/kcd2mp-lua-deploy-gotcha.md).
+    mp_log("PR11-PARK build marker: a bound body's layer is stopped only under a clip of the mod (mp_w225_park on|off)")
+    mp_log(string.format("PR11-PATIENCE build marker: patience=%s native_stale_s=%.1f native_resend_s=%.1f (mp_w225_patience on|off)",
+        KCD2MP.npcNativePatience and "on" or "off", TUNE.NPC_NATIVE_STALE_S, TUNE.NPC_NATIVE_RESEND_S))
     mp_log(string.format("WO118-BUILD npc_native_write=%s npc_detach=%s native_stale_s=%.1f native_retry_s=%.0f"
         .. " -- per-frame native write at the frame hook (ground collider kept), MP-NPCPULL + MP-NPCBIND in kcdmp-native.log,"
         .. " mp_npc_trace <name> [s]; mp_puppet_rate is legacy-only (mp_preset_legacy = native off, detach off)",
@@ -32334,7 +32785,15 @@ System.AddCCommand("mp_w195_status", 'KCD2MP_W195Status()', "WO-195: the dead-co
 
 -- 1: a copy the host's death left upright (the mod's ApplyDeath kills the soul with no death reaction: it stays frozen in the dead
 -- action's first pose) is laid down by the game's own ragdoll. Only a body that reads dead; the agent asks after its 1 s check.
-function KCD2MP_W195Ragdoll(name)
+-- WO-224 D (mp_w224_death): the script's physics ragdoll is not thrown at a dead copy NEAR the local player. There the game's own
+-- ragdoll request (the DLL's finish asks the body's ragdoll manager) lays a body down at once unless the body is still held by what
+-- it was doing (a seat, a kneel, a post) -- and on such a held body the script's ragdoll does not take either, and about one time
+-- in ten the game closed 0.2 to 1.4 s later (every close of the staged massacre). The request stands; the agent's dead-lay sweep,
+-- six seconds or more after the death, passes `last` and may use the script's ragdoll (thrown that late it was never followed by a
+-- fault). The agent no longer calls this 2.5 s after a death at all while the switch is on; the rule here keeps any other early
+-- caller off a body near the player.
+KCD2MP_W224_NEAR_M = 120
+function KCD2MP_W195Ragdoll(name, last)
     local w = KCD2MP.w195
     if not w.deadRelease then return false end
     local e = nil
@@ -32345,8 +32804,25 @@ function KCD2MP_W195Ragdoll(name)
         mp_log(string.format("WO195-RAGDOLL npc=%s refused (%s)", tostring(name), not e and "no body" or not dead and "it is not dead here" or "no RagDollize"))
         return false
     end
+    if last ~= true and KCD2MP_W224On and KCD2MP_W224On("w224_death") and player then
+        local d = nil
+        pcall(function()
+            local a, p = e:GetWorldPos(), player:GetWorldPos()
+            d = math.sqrt((a.x - p.x) ^ 2 + (a.y - p.y) ^ 2 + (a.z - p.z) ^ 2)
+        end)
+        if d and d < KCD2MP_W224_NEAR_M then
+            w.stats.w224Held = (w.stats.w224Held or 0) + 1
+            if w.stats.w224Held <= 60 or w.stats.w224Held % 50 == 0 then
+                mp_log(string.format("WO195-RAGDOLL npc=%s refused: %.0f m from this player -- the game's own ragdoll request stands (asked again); the script's physics ragdoll only from the sweep, six seconds after the death on [n=%d]",
+                    tostring(name), d, w.stats.w224Held))
+            end
+            return false
+        end
+    end
+    if KCD2MP_W221RagdollRefused and KCD2MP_W221RagdollRefused(e, name, "WO195-RAGDOLL") then return false end
     local ok, err = pcall(function() e:RagDollize(0) end)
     w.stats.ragdolled = (w.stats.ragdolled or 0) + 1
+    if KCD2MP_W221RagdollDone then KCD2MP_W221RagdollDone(name) end
     mp_log(string.format("WO195-RAGDOLL npc=%s -> %s -- the dead copy stood upright: the game's own ragdoll lays it down", tostring(name), ok and "ok" or ("FAILED " .. tostring(err))))
     return ok
 end
@@ -35360,16 +35836,57 @@ do
         end
     end
     -- the agent: live 1 = a session runs (every 5 s), 0 = it ended or the game quits; chosen = the launcher's setting
+    -- PR11 24 (host; 16.11 13:11-13:23): the joiner's copies froze mid-walk the farther they were from the HOST (frozen while moving:
+    -- 1.4 % at 20-40 m, 9 % at 40-60 m, 19 % at 60-90 m) -- on the host itself the NPCs past ~90 m stood still 82 % of their walking
+    -- samples: the engine stops updating the AI and the skeletons (root-motion walking) of what the host's camera does not see. While a
+    -- session runs with a partner on the host, both are forced on (ai_UpdateAllAlways: "over-rides the auto-disabling of invisible/distant
+    -- AI"; ca_ForceUpdateSkeletons: every skeleton updated, seen or not); the player's own values come back when the session ends.
+    -- WO-225: mp_w225_far_npcs on|off (default on).
+    W207.pr11Far = W207.pr11Far or { on = true, was = {} }
+    local KF = W207.pr11Far
+    local KF_CVARS = { "ai_UpdateAllAlways", "ca_ForceUpdateSkeletons" }
+    local function pr11_far_apply(why)
+        local want = A.live and KF.on and KCD2MP_W134HostActive ~= nil and KCD2MP_W134HostActive() == true
+        for _, cv in ipairs(KF_CVARS) do
+            local ok, v = pcall(System.GetCVar, cv)
+            local cur = ok and tonumber(v) or nil
+            if want then
+                if cur ~= nil and KF.was[cv] == nil then KF.was[cv] = cur end
+                if cur ~= nil and cur ~= 1 then
+                    pcall(System.SetCVar, cv, "1")
+                    mp_log(string.format("PR11-24 %s 1 while a partner plays on this host -- the NPCs far from the host's camera keep moving (was %s; %s)", cv, tostring(KF.was[cv]), tostring(why)))
+                elseif cur == nil then
+                    mp_log("PR11-24 " .. cv .. " unreadable -- left alone")
+                end
+            elseif KF.was[cv] ~= nil then
+                pcall(System.SetCVar, cv, tostring(KF.was[cv]))
+                mp_log(string.format("PR11-24 %s back to the player's own %s (%s)", cv, tostring(KF.was[cv]), tostring(why)))
+                KF.was[cv] = nil
+            end
+        end
+    end
     function KCD2MP_W207KeepAwake(live, chosen)
         A.live = tonumber(live) == 1
         if chosen ~= nil then A.chosen = tonumber(chosen) == 1 end
         A.pushAt = os.clock()
         w207_apply(A.live and "session" or "session over")
+        pcall(pr11_far_apply, A.live and "session" or "session over")   -- PR11 24
         return true
     end
     -- the mod's own clock: an agent gone without a word (killed) gives the player's value back after 20 s
     function KCD2MP_W207AwakeWatch()
         if A.was ~= nil and A.live and os.clock() - A.pushAt > 20 then A.live = false; w207_restore("no word from the agent for 20 s") end
+        if not A.live and next(KF.was) ~= nil then pcall(pr11_far_apply, "no session") end   -- PR11 24
+    end
+    function KCD2MP_Pr11FarNpcs(arg)
+        local v = KCD2MP_Wo122ParseBool(arg)
+        if v == "bad" or v == nil then
+            mp_log("PR11-24 mp_w225_far_npcs is " .. (KF.on and "on" or "off") .. " (on|off)")
+            return v ~= "bad"
+        end
+        KF.on = v
+        pcall(pr11_far_apply, "mp_w225_far_npcs " .. (v and "on" or "off"))
+        return true
     end
     function KCD2MP_W207SetKeepAwake(arg)
         local v = KCD2MP_Wo122ParseBool(arg)
@@ -36768,6 +37285,2020 @@ do
         local fname = "KCD2MP_W218Set_" .. k
         _G[fname] = function(arg) return KCD2MP_W218Set(k, arg) end
         System.AddCCommand(label, fname .. "(%line)", "WO-218 " .. (W218.HELP[k] or k) .. " (default on): " .. label .. " on|off")
+    end
+end
+
+-- ===== WO-221: bodies that walk right, and a horse each (docs/WO-221-findings.md) =====
+-- Every switch ships on. The agent tells this file the states (KCD2MP_W221Cfg, with the bench's twins applied); a console switch here goes
+-- to the agent, which tells the DLL and this file back. mp_w221_status lists them.
+do
+    W221 = W221 or {}
+    W221.on = W221.on or {}
+    W221.NAMES = {
+        combat_action_end = "mp_combat_action_end", talk_hold = "mp_talk_hold", drive = "mp_drive", holders = "mp_holders",
+        shop_keeper = "mp_shop_keeper", own_horse = "mp_own_horse", talk_force = "mp_talk_force",
+        corpse_look = "mp_corpse_look", horse_drop = "mp_horse_drop", saddlebags = "mp_saddlebags", route_quiet = "mp_route_quiet", cart_seat = "mp_cart_seat", cart_wheels = "mp_cart_wheels",
+        ragdoll_once = "mp_ragdoll_once",
+    }
+    W221.HELP = {
+        combat_action_end = "A: (both) no combat animation of ours outlives its body's combat part (the joiner's fight crash)",
+        talk_hold = "B: (joiner) a copy woken for a talk asks nothing of its own schedule while it talks (the trade that closed)",
+        drive = "C: (joiner) a walking person is moved by the game's own movement, not placed: the step and the feet are the game's",
+        holders = "C.3: (joiner) one table says who holds a body: the driver, the writer, a seat, an activity, a fall, a mount, a one-shot",
+        shop_keeper = "B: (both) a shopkeeper's copy keeps the same shop as the host's keeper, so the joiner's Trade opens its shop",
+        own_horse = "D: (both) each player owns their own horse: the host's world keeps the record, a purchase is the buyer's only",
+        corpse_look = "E.1: (both) a dead body the joiner did not see die has the host body's wounds",
+        horse_drop = "E.3: (both) an item dropped out of your own horse's inventory is a drop for both players, like one out of your own",
+        saddlebags = "D.4: (both) a horse's inventory is its owner's: it is the same in both games and kept by the host's saves; the partner may take from it",
+        route_quiet = "F: (host) the NPCs' route lines are read and sent only for joiners whose mp_route is on; (joiner) says so every 10 s",
+        cart_seat = "E.2: (joiner) a cart's rider keeps its seat's pose (the puppet start does not reset a body that sits on a cart)",
+        cart_wheels = "E.2: (joiner) the wheels of a cart's copy turn with the way the copy moves",
+        talk_force = "B: (joiner) a talk the person never answers (the request and its retry time out) is started the game's forced way",
+        ragdoll_once = "A: (joiner) a fresh corpse is laid down by one ragdoll at a time, after the game's own death action had its time, never when it already lies",
+    }
+    W221.DEFAULT_OFF = { own_horse = true, saddlebags = true }
+    function KCD2MP_W221On(name)
+        local k = tostring(name)
+        local v = W221.on[k]
+        if v == nil then return not W221.DEFAULT_OFF[k] end
+        return v
+    end
+    function KCD2MP_W221Cfg(list)
+        local n = 0
+        for kv in string.gmatch(tostring(list or ""), "[^,]+") do
+            local k, v = string.match(kv, "^%s*([%w_]+)=(%a+)%s*$")
+            if k and W221.NAMES[k] then W221.on[k] = (v == "on"); n = n + 1 end
+        end
+        if n > 0 and not W221.told then
+            W221.told = true
+            local parts = {}
+            for k in pairs(W221.NAMES) do parts[#parts + 1] = k .. "=" .. (KCD2MP_W221On(k) and "on" or "off") end
+            table.sort(parts)
+            mp_log("WO221-CFG " .. table.concat(parts, " "))
+        end
+        return true
+    end
+    function KCD2MP_W221Set(name, arg)
+        local label = W221.NAMES[tostring(name)]
+        if not label then mp_log("WO221-TOGGLE unknown switch '" .. tostring(name) .. "'"); return false end
+        local v = KCD2MP_Wo122ParseBool(arg)
+        if v == "bad" then mp_log(label .. ": expected on|off, got '" .. tostring(arg) .. "'"); return false end
+        if v == nil then mp_log("WO221-TOGGLE " .. label .. " is " .. (KCD2MP_W221On(name) and "on" or "off")); return true end
+        W221.on[tostring(name)] = v
+        mp_log("WO221-TOGGLE " .. label .. " " .. (v and "on" or "off") .. " -- sent to the agent")
+        KCD2MP_EmitEvent("w221_cfg", tostring(name) .. "=" .. (v and "on" or "off"))
+        return true
+    end
+    function KCD2MP_W221Status()
+        local parts = {}
+        for k, label in pairs(W221.NAMES) do parts[#parts + 1] = label .. "=" .. (KCD2MP_W221On(k) and "on" or "off") end
+        table.sort(parts)
+        mp_log("WO221-STATUS " .. table.concat(parts, " "))
+        KCD2MP_EmitEvent("w221_status", "")
+        return true
+    end
+    -- B (host, every 10 s, asked by the agent): which shop each keeper near a player keeps. In the game a keeper keeps a shop only
+    -- while its own state holds the "open shop" element (its brain takes it up with its work); a joiner's copies never do, so the
+    -- host says it and the joiner's DLL opens the same shop with the copy (the shop's own call). The game's own script call reads it.
+    function KCD2MP_W221HostKeepers()
+        if not (Shops and Shops.GetShopDBIdByKeeper) then return false end
+        local out, seen = {}, {}
+        local centers = {}
+        if player then centers[#centers + 1] = player:GetWorldPos() end
+        for _, g in pairs(KCD2MP.ghosts or {}) do if g.entity then pcall(function() centers[#centers + 1] = g.entity:GetWorldPos() end) end end
+        for _, c in ipairs(centers) do
+            local ents = {}
+            pcall(function() ents = System.GetEntitiesInSphere(c, 300) or {} end)
+            for _, e in ipairs(ents) do
+                if e.soul and e ~= player and (e.class == "NPC" or e.class == "NPC_Female") then
+                    local n = nil
+                    pcall(function() n = e:GetName() end)
+                    if n and not seen[n] and #n <= 59 and string.match(n, "^[%w_]+$") and not string.find(n, "^kcd2mp_") then
+                        seen[n] = true
+                        local id = -1
+                        pcall(function() id = Shops.GetShopDBIdByKeeper(e.id) end)
+                        if type(id) == "number" and id >= 0 and #out < 80 then out[#out + 1] = n .. "=" .. string.format("%d", id) end
+                    end
+                end
+            end
+        end
+        KCD2MP_EmitEvent("w221_keepers", #out > 0 and table.concat(out, ",") or "-")
+        return true
+    end
+    -- D (mp_own_horse): a horse per player. The game has one "player's horse"; the host's world keeps the record of whose horse is whose
+    -- (the agent), and each game's own "player's horse" is made what the record says for its player.
+    W221.horse = W221.horse or { mine = nil, fixes = 0, waits = 0 }
+    -- host (asked by the agent every 10 s): this game's own player's horse, by name
+    function KCD2MP_W221HostOwnHorse()
+        local name = nil
+        pcall(function()
+            local id = player.player:GetHorseId()
+            local e = id and id ~= 0 and System.GetEntity(id) or nil
+            if e and e.class == "Horse" then name = e:GetName() end
+        end)
+        if name and not string.find(name, "^[%w_]+$") then name = nil end
+        KCD2MP_EmitEvent("w221_hosthorse", name or "-")
+        return true
+    end
+    -- host (the agent, on a change of the record): "<ghost>=<horse>,..." -- the horses of the joiners in this world (the whistle's
+    -- and the call's list: WO-160's marks are the record's now)
+    function KCD2MP_W221PeerHorses(csv)
+        local w = KCD2MP.w160
+        if not w then return false end
+        local was = w.peerHorses or {}
+        w.peerHorses = {}
+        local n = 0
+        for peer, horse in string.gmatch(tostring(csv or ""), "(%d+)=([%w_]+)") do w.peerHorses[peer] = horse; n = n + 1 end
+        -- a horse the record no longer names is the world's again: its own brain back
+        W221.waiting = W221.waiting or {}
+        for _, old in pairs(was) do
+            local still = false
+            for _, h in pairs(w.peerHorses) do if h == old then still = true end end
+            if not still and W221.waiting[old] then
+                W221.waiting[old] = nil
+                pcall(function() System.ExecuteCommand("wh_ai_ResumeNPC " .. old) end)
+                mp_log("WO221-HORSE host: " .. old .. " is no joiner's horse any more -- its own brain again")
+            end
+        end
+        mp_log(string.format("WO221-HORSE host: the record names %d joiner horse(s) in this world: %s", n, n > 0 and tostring(csv) or "none"))
+        return true
+    end
+    -- joiner (the agent, when the host's record says so): this player's own horse by name, "" = none
+    function KCD2MP_W221MyHorse(name)
+        name = tostring(name or "")
+        if name ~= "" and not string.find(name, "^[%w_]+$") then return false end
+        local wasKnown = W221.horse.mine ~= nil
+        W221.horse.mine = name
+        -- the next session tick reads this game's horse at once (not up to 5 s later) and makes it what the record says
+        if not wasKnown and KCD2MP.w160 and KCD2MP.w160.ownHorse then KCD2MP.w160.ownHorse.at = -1e9 end
+        if KCD2MP_W221BagsOwner then pcall(KCD2MP_W221BagsOwner, name, wasKnown) end
+        mp_log("WO221-HORSE joiner: the host's record says this player's own horse is " .. (name ~= "" and name or "none"))
+        return true
+    end
+    -- joiner (WO-160's 5 s tick, after it read this game's own "player's horse"): made what the record says. A horse this game
+    -- has just made its player's (a purchase: the word is on its way to the host) is left alone for 20 s; nothing is changed
+    -- while the player rides. Returns the name this game holds after it (the tick's own memory).
+    function KCD2MP_W221HorseKeep(localName, changedAt)
+        local h = W221.horse
+        if not KCD2MP_W221On("own_horse") or h.mine == nil then return localName end
+        local rec = h.mine ~= "" and h.mine or nil
+        if rec == localName then return localName end
+        if changedAt and (os.clock() - changedAt) < 20.0 then h.waits = h.waits + 1; return localName end
+        local riding = false
+        pcall(function() riding = player.human:IsMounted() == true end)
+        if riding then h.waits = h.waits + 1; return localName end
+        if not rec then
+            local ok = pcall(function() player.player:ClearPlayerHorse() end)
+            h.fixes = h.fixes + 1
+            mp_log(string.format("WO221-HORSE joiner: this game held %s as its player's horse, the record says none -> cleared (%s)", tostring(localName), ok and "ok" or "the call failed"))
+            return ok and nil or localName
+        end
+        local e = nil
+        pcall(function() e = System.GetEntityByName(rec) end)
+        if not (e and e.class == "Horse") then
+            if (h.notHereAt or -1e9) < os.clock() - 60 then
+                h.notHereAt = os.clock()
+                mp_log("WO221-HORSE joiner: the record's horse " .. rec .. " is not in this game now (far from this player): set when it is")
+            end
+            return localName
+        end
+        local ok = pcall(function() player.player:SetPlayerHorse(e.id) end)
+        h.fixes = h.fixes + 1
+        mp_log(string.format("WO221-HORSE joiner: this game held %s as its player's horse, the record says %s -> set (%s)", tostring(localName), rec, ok and "ok" or "the call failed"))
+        return ok and rec or localName
+    end
+    -- D.2 (host): a joiner's whistle calls HIS horse, by the horse's own movement. The game's own recipe for its one player's horse
+    -- (interrupt_animal_moveToPlayer): a move to the caller -- a walk under 10 m, faster under 20 m, the fastest beyond; it stops 3 to
+    -- 4 m short; the destination is read again every 2 s -- and only when it has not arrived after 15 s is it put down out of sight
+    -- behind the caller, from where it comes on. Here the move is the engine's own movement request (the DLL, op 195), asked every
+    -- 2 s; the horse's brain is paused for the trip (its own plans would cancel the request) and given back at its end.
+    --   WO221-CALL ghost=<n> horse=<name> start|order|teleport|end why=<w>
+    W221.calls = W221.calls or {}
+    W221.callStats = W221.callStats or { started = 0, arrived = 0, teleports = 0, gaveUp = 0, refused = 0, orders = 0 }
+    local function w221_planar(a, b) return math.sqrt((a.x - b.x) ^ 2 + (a.y - b.y) ^ 2) end
+    local function w221_figure(src)
+        local g = KCD2MP.ghosts and (KCD2MP.ghosts[src] or KCD2MP.ghosts[tonumber(src) or -1])
+        return g and g.entity
+    end
+    local function w221_ridden(name, e)
+        if KCD2MP_W151HorseRidden and KCD2MP_W151HorseRidden(name) then return true end
+        local rider = false
+        pcall(function() if e.horse and e.horse.HasRider then rider = e.horse:HasRider() == true end end)
+        return rider
+    end
+    function KCD2MP_W221Call(src)
+        src = tostring(src)
+        local st = W221.callStats
+        local name = KCD2MP.w160 and KCD2MP.w160.peerHorses[src]
+        if not name then
+            st.refused = st.refused + 1
+            if st.refused <= 20 then mp_log("WO221-CALL ghost=" .. src .. " whistled: the record names no horse of his in this world -- nothing is called") end
+            return false
+        end
+        local c = W221.calls[src]
+        if c and c.horse == name then return true end   -- already on its way
+        local e = nil
+        pcall(function() e = System.GetEntityByName(name) end)
+        local av = w221_figure(src)
+        local why = (not e) and "the horse is not in the host's world now" or (not av) and "his figure is not here" or w221_ridden(name, e) and "it has a rider" or nil
+        if why then
+            st.refused = st.refused + 1
+            mp_log(string.format("WO221-CALL ghost=%s horse=%s refused: %s", src, name, why))
+            return false
+        end
+        local d = 0
+        pcall(function() d = w221_planar(av:GetWorldPos(), e:GetWorldPos()) end)
+        if d <= 4.5 then
+            mp_log(string.format("WO221-CALL ghost=%s horse=%s is %.1f m from his figure already -- left where it is", src, name, d))
+            return true
+        end
+        local now = os.clock()
+        W221.calls[src] = { horse = name, t0 = now, legAt = now, orderAt = -1e9, teleports = 0, orders = 0, d0 = d }
+        st.started = st.started + 1
+        pcall(function() System.ExecuteCommand("wh_ai_PauseNPC " .. name) end)
+        mp_log(string.format("WO221-CALL ghost=%s horse=%s start: %.0f m from his figure -- it comes by its own movement (its brain paused for the trip)", src, name, d))
+        KCD2MP_W221CallTick()
+        return true
+    end
+    -- D.2 (host, once a second): a joiner's horse waits where it is. In the game alone the player's horse waits for him; on the
+    -- host a joiner's horse is not the game's player horse, and with its own brain it walks home to the trader's stable (the
+    -- bench: within a minute of the call's end). So its brain stays paused in the host's world -- while it waits, while its owner
+    -- rides it (the DLL writes a ridden horse from its rider's stream) and for a call's trip; paused again after a load (a new body).
+    function KCD2MP_W221HorsesWait()
+        local w = KCD2MP.w160
+        if not (w and w.peerHorses) or not KCD2MP_W221On("own_horse") then return end
+        W221.waiting = W221.waiting or {}
+        for _, name in pairs(w.peerHorses) do
+            local e = nil
+            pcall(function() e = System.GetEntityByName(name) end)
+            if e and e.class == "Horse" and W221.waiting[name] ~= tostring(e.id) then
+                W221.waiting[name] = tostring(e.id)
+                pcall(function() System.ExecuteCommand("wh_ai_PauseNPC " .. name) end)
+                mp_log("WO221-HORSE host: " .. name .. " waits where it is for its owner (its brain paused in this world)")
+            end
+        end
+    end
+    function KCD2MP_W221CallTick()
+        pcall(KCD2MP_W221HorsesWait)
+        if next(W221.calls) == nil then return end
+        local now = os.clock()
+        local st = W221.callStats
+        for src, c in pairs(W221.calls) do
+            local e, av, why = nil, w221_figure(src), nil
+            pcall(function() e = System.GetEntityByName(c.horse) end)
+            local ap, hp = nil, nil
+            if e and av then pcall(function() ap = av:GetWorldPos(); hp = e:GetWorldPos() end) end
+            if not (ap and hp) then why = "the horse or his figure left this world"
+            elseif not KCD2MP_W221On("own_horse") then why = "mp_own_horse off"
+            elseif w221_ridden(c.horse, e) then why = "it has a rider"
+            else
+                local d = w221_planar(ap, hp)
+                if d <= 4.5 then
+                    why = string.format("arrived (%.1f m from his figure, %.1f s, %d order(s), %d teleport(s))", d, now - c.t0, c.orders, c.teleports)
+                    st.arrived = st.arrived + 1
+                elseif (now - c.t0) > 60.0 then
+                    why = string.format("not there after 60 s (%.0f m off)", d)
+                    st.gaveUp = st.gaveUp + 1
+                elseif (now - c.legAt) >= 15.0 then
+                    -- the game's own rule: not arrived after 15 s -> put down behind the caller, out of his sight, and it comes on
+                    local back = 25.0
+                    pcall(function() local v = tonumber(System.GetCVar("wh_horse_WhistleTeleportBackDistance")); if v and v > 5 and v < 200 then back = v end end)
+                    local yaw = 0
+                    pcall(function() local a = av:GetWorldAngles(); yaw = a and a.z or 0 end)
+                    local px, py = ap.x + math.sin(yaw) * back, ap.y - math.cos(yaw) * back
+                    local pz = ap.z
+                    pcall(function() pz = System.GetTerrainElevation({ x = px, y = py, z = ap.z }) or ap.z end)
+                    if math.abs(pz - ap.z) > 8.0 then pz = ap.z end
+                    pcall(function() e:SetWorldPos({ x = px, y = py, z = pz + 0.3 }); e:SetWorldAngles({ x = 0, y = 0, z = yaw }) end)
+                    c.legAt = now; c.orderAt = -1e9; c.teleports = c.teleports + 1
+                    st.teleports = st.teleports + 1
+                    mp_log(string.format("WO221-CALL ghost=%s horse=%s teleport: still %.0f m off after 15 s -> put down %.0f m behind his figure (the game's own rule), it comes on", src, c.horse, d, back))
+                elseif (now - c.orderAt) >= 2.0 then
+                    local gait = d < 10.0 and 0 or (d < 20.0 and 2 or 3)
+                    local k = 3.0 / math.max(d, 0.01)   -- 3 m short of him, on the horse's side
+                    KCD2MP_EmitEvent("w221_go", string.format("%s %.2f %.2f %.2f %d", c.horse, ap.x + (hp.x - ap.x) * k, ap.y + (hp.y - ap.y) * k, ap.z, gait))
+                    c.orderAt = now; c.orders = c.orders + 1
+                    st.orders = st.orders + 1
+                    if c.orders <= 3 then mp_log(string.format("WO221-CALL ghost=%s horse=%s order: %.0f m off, gait %d", src, c.horse, d, gait)) end
+                end
+            end
+            if why then
+                KCD2MP_EmitEvent("w221_stop", c.horse)
+                mp_log(string.format("WO221-CALL ghost=%s horse=%s end why=%s -- it waits there", src, c.horse, why))
+                W221.calls[src] = nil
+            end
+        end
+    end
+    -- B (mp_talk_force, joiner): a talk the copy never takes. A copy woken for a talk sometimes does not take the player's request at
+    -- all -- its own brain is in the middle of something it does not leave (the bench: the inn's second maid, 2 of 12 talks, the
+    -- request and WO-164's one retry both timed out) -- and the player stands there for 20 s. When the retry has not started 4 s on,
+    -- the conversation is started the way the game starts one that must happen (DialogModule.ForceDialog, the game's own call): the
+    -- same dialogue with the same choices, the trade among them, without waiting for the copy's brain.
+    --   WO221-TALK force npc=<n> ok=<bool> -- ...
+    W221.forceStats = W221.forceStats or { forced = 0, failed = 0 }
+    function KCD2MP_W221TalkForce(name, t)
+        if not KCD2MP_W221On("talk_force") then return false end
+        t.w221Forced = true
+        local e = nil
+        pcall(function() e = System.GetEntityByName(name) end)
+        if not (e and player and DialogModule and DialogModule.ForceDialog) then
+            W221.forceStats.failed = W221.forceStats.failed + 1
+            mp_log("WO221-TALK force npc=" .. tostring(name) .. " not possible here (no body, or this build has no ForceDialog)")
+            return false
+        end
+        -- this player's open request goes first (the soul's own way, as the retry does): the forced dialogue is the one that runs
+        pcall(function()
+            local s = player.soul
+            if s and s.RestrictDialog then s:RestrictDialog(true); s:RestrictDialog(false) end
+        end)
+        t.id = nil
+        t.since = os.clock()   -- the talk's own start window begins again
+        local ok = pcall(DialogModule.ForceDialog, e.id, player.id)
+        if ok then W221.forceStats.forced = W221.forceStats.forced + 1 else W221.forceStats.failed = W221.forceStats.failed + 1 end
+        mp_log(string.format("WO221-TALK force npc=%s ok=%s -- the request and its retry were not taken: the conversation is started the game's own forced way [n=%d]",
+            tostring(name), tostring(ok), W221.forceStats.forced))
+        KCD2MP_EmitEvent("w164_talk", "retry " .. tostring(name) .. " forced=" .. (ok and "ok" or "err"))
+        return ok
+    end
+    -- B (mp_talk_hold, joiner): a copy is woken for a talk only once the DLL holds its schedule (the agent's word, KCD2MP_W221TalkHeld),
+    -- or 400 ms on -- woken first, its scheduler asked for its job's animation before the hold was there and the dialogue waited behind
+    -- that request for good.
+    W221.resumeWait = W221.resumeWait or {}
+    function KCD2MP_W221ResumeHeld(name)
+        W221.resumeWait[name] = os.clock()
+        Script.SetTimer(400, function() KCD2MP_W221TalkHeld(name, "timeout") end)
+    end
+    function KCD2MP_W221ResumePending(name) return W221.resumeWait[name] ~= nil end
+    function KCD2MP_W221TalkHeld(name, how)
+        name = tostring(name)
+        local at = W221.resumeWait[name]
+        if not at then return false end
+        W221.resumeWait[name] = nil
+        local talking = KCD2MP.w137 and KCD2MP.w137.talking[name] ~= nil
+        if talking and KCD2MP._npcPaused[name] ~= nil then mp_wo102_resume(name, "w137-talk") end
+        mp_log(string.format("WO221-TALK npc=%s woken %.0f ms after the ask (%s)%s", name, (os.clock() - at) * 1000, tostring(how),
+            talking and "" or " -- the talk was over already: left paused"))
+        return true
+    end
+    -- D.4 (mp_saddlebags): a horse's inventory is its owner's. The joiner's game shows HIS copy of his horse, with its own inventory;
+    -- the horse the host's world keeps (and saves) is another. One authority at a time, by where the owner is:
+    --   * the owner in the session: his copy is the list. The mod sends its contents (by item class) on every change; the host's
+    --     horse is made the same (items made, items removed) -- so the horse carries on the host's screen what it carries on his, and
+    --     the host's save keeps it. The partner (the host's player) may take from it like from a shared body: what he takes waits in
+    --     this machine's escrow until the owner's game has given it up (it removes it from the copy and says so) -- first come, first
+    --     served; refused when the owner took it first (the escrowed copy is deleted: it never was his), put back when no answer comes.
+    --     What the partner puts in is handed back to him (only its owner loads this horse).
+    --   * the owner joining: the host's horse is the list (it is what the world kept). The host sends it once, the copy is made the
+    --     same, and only then does the copy speak again. A horse just bought speaks at once (its first gear is the owner's game's).
+    --   * the owner away: the host's horse is an ordinary inventory of the host's world.
+    -- Never under an open inventory screen (a change under it crashes the game at its close, WO-166 / WO-201): it waits.
+    --   WO221-LEDGER side=<host|joiner> ev=<bag-in|bag-out|take-ask|take-grant|take-refuse|take-back|put-back|base> horse=<n> cls=<c8> n=<k> ...
+    W221.bags = W221.bags or { rev = 0, sig = nil, sentAt = -1e9, based = false, horse = nil, host = {}, pend = {}, parts = {}, tokN = 0,
+                               stats = { sent = 0, applied = 0, made = 0, removed = 0, asks = 0, grants = 0, refusals = 0, backs = 0, putBacks = 0, bases = 0 } }
+    local BG = W221.bags
+    local function bag_on() return KCD2MP_W221On("saddlebags") and KCD2MP_W221On("own_horse") end
+    local function bag_screen() return W201 ~= nil and W201.inv ~= nil and W201.inv.open == true end
+    local function bag_ledger(side, ev, horse, cls, n, extra)
+        mp_log(string.format("WO221-LEDGER side=%s ev=%s horse=%s cls=%s n=%d%s", side, ev, tostring(horse), string.sub(tostring(cls), 1, 8), n or 0, extra and (" " .. extra) or ""))
+    end
+    -- an inventory by item class: { [class] = units }
+    local function bag_counts(e)
+        local c, hp = {}, {}
+        local ok = pcall(function()
+            for _, id in ipairs(e.inventory:GetInventoryTable() or {}) do
+                local it = ItemManager.GetItem(id)
+                if it and it.class then
+                    local k = tostring(it.class)
+                    c[k] = (c[k] or 0) + (it.amount or 1)
+                    local h = tonumber(it.health) or 1
+                    if hp[k] == nil or h < hp[k] then hp[k] = h end   -- a class's condition on the wire: its worst piece's
+                end
+            end
+        end)
+        if not ok then return nil end
+        return c, hp
+    end
+    local function bag_text(c, hp)
+        local out = {}
+        for cls, n in pairs(c) do
+            if string.match(cls, "^[%x%-]+$") and #cls == 36 then
+                out[#out + 1] = cls .. ":" .. string.format("%d:%d", n, math.floor(math.max(0, math.min(1, (hp and hp[cls]) or 1)) * 100 + 0.5))
+            end
+        end
+        table.sort(out)
+        return out
+    end
+    local function bag_parse(items)
+        local c, hp = {}, {}
+        for cls, n, h in string.gmatch(tostring(items or ""), "([%x%-]+):(%d+):(%d+)") do if #cls == 36 then c[cls] = tonumber(n); hp[cls] = (tonumber(h) or 100) / 100 end end
+        return c, hp
+    end
+    -- an inventory made what a list says, by class; returns made, removed (units)
+    local function bag_reconcile(e, want, side, horse, skip, hp)
+        local have = bag_counts(e)
+        if not have then return 0, 0 end
+        local made, removed = 0, 0
+        for cls, n in pairs(want) do
+            local h = have[cls] or 0
+            if n > h and not (skip and skip[cls]) then
+                local before = {}
+                pcall(function() for _, id in ipairs(e.inventory:GetInventoryTable() or {}) do before[tostring(id)] = true end end)
+                if pcall(function() e.inventory:CreateItem(cls, (hp and hp[cls]) or 1, n - h) end) then
+                    made = made + (n - h)
+                    bag_ledger(side, "bag-in", horse, cls, n - h)
+                    -- gear is worn as on its owner's horse (a saddle that only lies in the bags does not show)
+                    pcall(function()
+                        for _, id in ipairs(e.inventory:GetInventoryTable() or {}) do
+                            if not before[tostring(id)] and e.actor and e.actor.EquipInventoryItem then pcall(function() e.actor:EquipInventoryItem(id) end) end
+                        end
+                    end)
+                end
+            end
+        end
+        for cls, h in pairs(have) do
+            local n = want[cls] or 0
+            if h > n and not (skip and skip[cls]) then
+                if pcall(function() e.inventory:DeleteItemOfClass(cls, h - n) end) then
+                    removed = removed + (h - n)
+                    bag_ledger(side, "bag-out", horse, cls, h - n)
+                end
+            end
+        end
+        return made, removed
+    end
+    local function bag_send(ev, head, list)
+        local n = math.max(1, math.ceil(#list / 20))
+        for part = 1, n do
+            local chunk = {}
+            for i = (part - 1) * 20 + 1, math.min(#list, part * 20) do chunk[#chunk + 1] = list[i] end
+            KCD2MP_EmitEvent(ev, string.format("%s %d %d %s", head, part, n, #chunk > 0 and table.concat(chunk, ",") or "-"))
+        end
+    end
+
+    -- ---- the owner (a joiner), once a second
+    function KCD2MP_W221BagsTick()
+        if not bag_on() then return end
+        local name = W221.horse and W221.horse.mine
+        if not name or name == "" then BG.based = false; BG.horse = nil; return end
+        if BG.horse ~= name then return end          -- not this horse's turn to speak yet (a join waits for the host's list)
+        if not BG.based then return end
+        local e = nil
+        pcall(function() e = System.GetEntityByName(name) end)
+        if not (e and e.class == "Horse" and e.inventory) then return end
+        local c, hp = bag_counts(e)
+        if not c then return end
+        local list = bag_text(c, hp)
+        local sig = table.concat(list, ",")
+        local now = os.clock()
+        if sig == BG.sig and (now - BG.sentAt) < 30.0 then return end
+        BG.sig, BG.sentAt = sig, now
+        BG.rev = BG.rev + 1
+        BG.stats.sent = BG.stats.sent + 1
+        bag_send("w221_bags", string.format("%s %d", name, BG.rev), list)
+    end
+    -- the record changed here (KCD2MP_W221MyHorse): a horse just bought speaks at once, one found at a join waits for the host's list
+    function KCD2MP_W221BagsOwner(name, wasKnown)
+        if name == "" then BG.based = false; BG.horse = nil; return end
+        if BG.horse == name then return end
+        BG.horse, BG.sig, BG.rev = name, nil, 0
+        BG.based = wasKnown == true
+        mp_log(string.format("WO221-BAGS joiner: %s -- %s", name, BG.based and "just made this player's: its inventory here is the list (its first gear is this game's)"
+            or "this player's by the host's record: the host's horse is the list first (asked for)"))
+    end
+    -- the host's list at a join: the copy is made the same, then the copy speaks
+    function KCD2MP_W221BagBase(name, part, parts, items)
+        if not bag_on() then return false end
+        name = tostring(name)
+        part, parts = tonumber(part) or 1, tonumber(parts) or 1
+        if part == 1 then BG.parts = {}; BG.partsHp = {} end
+        local pc, ph = bag_parse(items)
+        for cls, n in pairs(pc) do BG.parts[cls] = n; BG.partsHp[cls] = ph[cls] end
+        if part < parts then return true end
+        local want, whp = BG.parts, BG.partsHp
+        BG.parts, BG.partsHp = {}, {}
+        if BG.horse ~= name or BG.based then return false end
+        if bag_screen() then BG.baseWait = { name = name, want = want, hp = whp }; return true end
+        local e = nil
+        pcall(function() e = System.GetEntityByName(name) end)
+        if not (e and e.class == "Horse" and e.inventory) then BG.baseWait = { name = name, want = want, hp = whp }; return true end
+        local made, removed = bag_reconcile(e, want, "joiner", name, nil, whp)
+        BG.based, BG.baseWait = true, nil
+        BG.stats.bases = BG.stats.bases + 1
+        bag_ledger("joiner", "base", name, "-", 0, string.format("made=%d removed=%d -- the copy carries what the host's horse carries; from here the copy is the list", made, removed))
+        return true
+    end
+    function KCD2MP_W221BagBaseRetry()
+        local w = BG.baseWait
+        if w and not bag_screen() then
+            local parts = bag_text(w.want, w.hp)
+            BG.parts = {}
+            KCD2MP_W221BagBase(w.name, 1, 1, #parts > 0 and table.concat(parts, ",") or "-")
+        end
+    end
+    -- the partner took <n> of <cls> from this player's horse in the host's world: given up here (removed from the copy), or not
+    function KCD2MP_W221BagTake(tok, name, cls, n)
+        n = tonumber(n) or 0
+        local verdict = "refuse"
+        if bag_on() and BG.horse == tostring(name) and BG.based and n > 0 then
+            if bag_screen() then verdict = "busy"
+            else
+                local e = nil
+                pcall(function() e = System.GetEntityByName(tostring(name)) end)
+                local have = 0
+                if e and e.inventory then pcall(function() have = e.inventory:GetCountOfClass(cls) end) end
+                if have >= n and pcall(function() e.inventory:DeleteItemOfClass(cls, n) end) then
+                    verdict = "grant"
+                    BG.stats.grants = BG.stats.grants + 1
+                    bag_ledger("joiner", "take-grant", name, cls, n, "tok=" .. tostring(tok) .. " -- the partner has it now")
+                else
+                    BG.stats.refusals = BG.stats.refusals + 1
+                    bag_ledger("joiner", "take-refuse", name, cls, n, "tok=" .. tostring(tok) .. " have=" .. tostring(have))
+                end
+            end
+        end
+        KCD2MP_EmitEvent("w221_bagans", string.format("%s %s", tostring(tok), verdict))
+        return true
+    end
+
+    -- ---- the host
+    local function bag_escrow() return W217 and W217.L and W217.L.escrow and W217.L.escrow() or nil end
+    -- the owner's list (a joiner's copy): this world's horse is made the same
+    function KCD2MP_W221HostBags(peer, name, rev, part, parts, items)
+        if not bag_on() then return false end
+        peer, name = tostring(peer), tostring(name)
+        if not (KCD2MP.w160 and KCD2MP.w160.peerHorses and KCD2MP.w160.peerHorses[peer] == name) then return false end
+        part, parts = tonumber(part) or 1, tonumber(parts) or 1
+        local key = peer .. "/" .. name
+        if part == 1 then BG.parts[key] = { c = {}, hp = {} } end
+        local acc = BG.parts[key] or { c = {}, hp = {} }
+        if not acc.c then acc = { c = {}, hp = {} } end
+        local pc, ph = bag_parse(items)
+        for cls, n in pairs(pc) do acc.c[cls] = n; acc.hp[cls] = ph[cls] end
+        BG.parts[key] = acc
+        if part < parts then return true end
+        BG.parts[key] = nil
+        local h = BG.host[name] or { want = {}, rev = 0 }
+        h.want, h.hp, h.rev, h.peer, h.at = acc.c, acc.hp, tonumber(rev) or 0, peer, os.clock()
+        BG.host[name] = h
+        return true
+    end
+    -- once a second: the horse follows its owner's list; the partner's take is asked of the owner; his put is handed back
+    function KCD2MP_W221HostBagsTick()
+        if not bag_on() or not player then return end
+        local now = os.clock()
+        -- a take nobody answered: back onto the horse
+        for tok, p in pairs(BG.pend) do
+            if now - p.at > 5.0 then
+                BG.pend[tok] = nil
+                local esc, e = bag_escrow(), nil
+                pcall(function() e = System.GetEntityByName(p.horse) end)
+                local back = 0
+                if esc and e then for _, w in ipairs(p.items) do if W217.L.move(esc, w, e) then back = back + 1 end end end
+                BG.stats.backs = BG.stats.backs + 1
+                bag_ledger("host", "take-back", p.horse, p.cls, p.n, string.format("tok=%s moved=%d -- its owner's game did not answer: back on the horse", tok, back))
+            end
+        end
+        if bag_screen() then return end
+        for name, h in pairs(BG.host) do
+            local g = KCD2MP.ghosts and (KCD2MP.ghosts[h.peer] or KCD2MP.ghosts[tonumber(h.peer) or -1])
+            local e = nil
+            pcall(function() e = System.GetEntityByName(name) end)
+            if not (g and g.entity) or not (KCD2MP.w160.peerHorses[h.peer] == name) then
+                BG.host[name] = nil   -- its owner left (or it is his no more): an ordinary inventory of this world
+            elseif e and e.class == "Horse" and e.inventory then
+                local have = bag_counts(e)
+                local pending = {}
+                for _, p in pairs(BG.pend) do if p.horse == name then pending[p.cls] = true end end
+                if have then
+                    local mine = bag_counts(player) or {}
+                    local was = h.mine or mine
+                    for cls, n in pairs(h.want) do
+                        local hv = have[cls] or 0
+                        -- fewer on the horse than its owner's list, and the host's player holds more of it than a second ago: he took it
+                        if hv < n and not pending[cls] and (mine[cls] or 0) > (was[cls] or 0) and (now - (h.at or 0)) > 1.0 then
+                            local k = math.min(n - hv, (mine[cls] or 0) - (was[cls] or 0))
+                            local esc, items = bag_escrow(), {}
+                            if esc then
+                                pcall(function()
+                                    for _, id in ipairs(player.inventory:GetInventoryTable() or {}) do
+                                        local it = ItemManager.GetItem(id)
+                                        if #items < k and it and tostring(it.class) == cls and W217.L.move(player, id, esc) then items[#items + 1] = id end
+                                    end
+                                end)
+                            end
+                            if #items > 0 then
+                                BG.tokN = BG.tokN + 1
+                                local tok = string.format("%d", 1000 + BG.tokN)
+                                BG.pend[tok] = { horse = name, cls = cls, n = #items, items = items, at = now, peer = h.peer }
+                                pending[cls] = true
+                                BG.stats.asks = BG.stats.asks + 1
+                                bag_ledger("host", "take-ask", name, cls, #items, "tok=" .. tok .. " -- held in escrow until its owner's game gives it up")
+                                KCD2MP_EmitEvent("w221_bagtake", string.format("%s %s %s %s %d", h.peer, tok, name, cls, #items))
+                                mine[cls] = (mine[cls] or 0) - #items
+                            end
+                        end
+                    end
+                    -- more on the horse than its owner's list, and the host's player holds less: his put -- handed back
+                    for cls, hv in pairs(have) do
+                        local n = h.want[cls] or 0
+                        if hv > n and (mine[cls] or 0) < (was[cls] or 0) and not pending[cls] then
+                            local k, moved = math.min(hv - n, (was[cls] or 0) - (mine[cls] or 0)), 0
+                            pcall(function()
+                                for _, id in ipairs(e.inventory:GetInventoryTable() or {}) do
+                                    local it = ItemManager.GetItem(id)
+                                    if moved < k and it and tostring(it.class) == cls and W217.L.move(e, id, player) then moved = moved + 1 end
+                                end
+                            end)
+                            if moved > 0 then
+                                BG.stats.putBacks = BG.stats.putBacks + 1
+                                bag_ledger("host", "put-back", name, cls, moved, "-- only its owner loads this horse")
+                                KCD2MP_ShowNativeToast("Only its owner can load this horse.")
+                                pending[cls] = true   -- this tick's reconcile leaves the class alone
+                            end
+                        end
+                    end
+                    local made, removed = bag_reconcile(e, h.want, "host", name, pending, h.hp)
+                    if made + removed > 0 then
+                        BG.stats.applied = BG.stats.applied + 1
+                        BG.stats.made, BG.stats.removed = BG.stats.made + made, BG.stats.removed + removed
+                    end
+                    h.mine = bag_counts(player) or mine
+                end
+            end
+        end
+    end
+    -- the owner's answer to a take
+    function KCD2MP_W221HostBagAnswer(peer, tok, verdict)
+        tok = tostring(tok)
+        local p = BG.pend[tok]
+        if not p or tostring(peer) ~= p.peer then return false end
+        BG.pend[tok] = nil
+        local esc, e = bag_escrow(), nil
+        pcall(function() e = System.GetEntityByName(p.horse) end)
+        if verdict == "grant" then
+            local moved = 0
+            if esc then for _, w in ipairs(p.items) do if W217.L.move(esc, w, player) then moved = moved + 1 end end end
+            local h = BG.host[p.horse]
+            if h and h.want[p.cls] then h.want[p.cls] = math.max(0, h.want[p.cls] - p.n) end
+            BG.stats.grants = BG.stats.grants + 1
+            bag_ledger("host", "take-grant", p.horse, p.cls, p.n, string.format("tok=%s moved=%d -- its owner's game gave it up: the partner's now", tok, moved))
+        elseif verdict == "refuse" then
+            local gone = 0
+            if esc then for _, w in ipairs(p.items) do if pcall(function() esc.inventory:DeleteItem(w) end) then gone = gone + 1 end end end
+            BG.stats.refusals = BG.stats.refusals + 1
+            bag_ledger("host", "take-refuse", p.horse, p.cls, p.n, string.format("tok=%s deleted=%d -- its owner had taken it first: the escrowed copy never was the partner's", tok, gone))
+            KCD2MP_ShowNativeToast("Already taken.")
+        else
+            local back = 0
+            if esc and e then for _, w in ipairs(p.items) do if W217.L.move(esc, w, e) then back = back + 1 end end end
+            BG.stats.backs = BG.stats.backs + 1
+            bag_ledger("host", "take-back", p.horse, p.cls, p.n, string.format("tok=%s moved=%d -- its owner has its inventory open: back on the horse", tok, back))
+            KCD2MP_ShowNativeToast("Your partner has that horse's bags open.")
+        end
+        return true
+    end
+    -- a joiner whose record names a horse joined: this world's horse is the list, once
+    function KCD2MP_W221HostBagBase(peer, name)
+        if not bag_on() then return false end
+        local e = nil
+        pcall(function() e = System.GetEntityByName(tostring(name)) end)
+        local c, hp = nil, nil
+        if e and e.inventory then c, hp = bag_counts(e) end
+        if not c then return false end
+        local list = bag_text(c, hp)
+        bag_send("w221_bagbase", string.format("%s %s", tostring(peer), tostring(name)), list)
+        bag_ledger("host", "base", name, "-", #list, "to=ghost " .. tostring(peer) .. " -- what this world's horse carries is the list its owner's copy starts from")
+        return true
+    end
+    System.AddCCommand("mp_w221_status", "KCD2MP_W221Status()", "WO-221: every WO-221 switch and the DLL's numbers")
+    for k, label in pairs(W221.NAMES) do
+        local fname = "KCD2MP_W221Set_" .. k
+        _G[fname] = function(arg) return KCD2MP_W221Set(k, arg) end
+        System.AddCCommand(label, fname .. "(%line)", "WO-221 " .. (W221.HELP[k] or k) .. " (default on): " .. label .. " on|off")
+    end
+end
+
+-- ===== WO-222: hits that land like single-player (docs/WO-222-findings.md) =====
+-- Every switch ships on. The agent tells this file the states (KCD2MP_W222Cfg, with the bench's twins applied); a console switch here goes
+-- to the agent, which tells the DLL and this file back. mp_w222_status lists them.
+do
+    W222 = W222 or {}
+    W222.on = W222.on or {}
+    W222.NAMES = {
+        react_parity = "mp_react_parity", react_show = "mp_react_show", flee_live = "mp_flee_live", swing_log = "mp_swing_log",
+        dead_lay = "mp_dead_lay", def_wait = "mp_def_wait",
+    }
+    W222.HELP = {
+        react_parity = "A: (host) a joiner's blow is applied the way the host's own blow would be, so the enemy flinches as it would at the host's",
+        react_show = "B: (joiner) the host's hit reaction plays on its copy here, ahead of anything the copy is doing",
+        flee_live = "D: (both) a fleeing or surrendering enemy is still an enemy for the joiner: its copy stays in his fight, runs, and can be struck",
+        swing_log = "E: (joiner) every swing of this player is accounted for in the log (what it touched, or why it touched nothing)",
+        dead_lay = "F.1: (joiner) a dead copy left standing is laid down",
+        def_wait = "C: (host) the wait for the joiner's own verdict on a blow follows the link (and a late verdict corrects the host's guess)",
+    }
+    function KCD2MP_W222On(name)
+        local v = W222.on[tostring(name)]
+        if v == nil then return true end
+        return v
+    end
+    function KCD2MP_W222Cfg(list)
+        local n = 0
+        for kv in string.gmatch(tostring(list or ""), "[^,]+") do
+            local k, v = string.match(kv, "^%s*([%w_]+)=(%a+)%s*$")
+            if k and W222.NAMES[k] then W222.on[k] = (v == "on"); n = n + 1 end
+        end
+        if n > 0 and not W222.told then
+            W222.told = true
+            local parts = {}
+            for k in pairs(W222.NAMES) do parts[#parts + 1] = k .. "=" .. (KCD2MP_W222On(k) and "on" or "off") end
+            table.sort(parts)
+            mp_log("WO222-CFG " .. table.concat(parts, " "))
+        end
+        return true
+    end
+    function KCD2MP_W222Set(name, arg)
+        local label = W222.NAMES[tostring(name)]
+        if not label then mp_log("WO222-TOGGLE unknown switch '" .. tostring(name) .. "'"); return false end
+        local v = KCD2MP_Wo122ParseBool(arg)
+        if v == "bad" then mp_log(label .. ": expected on|off, got '" .. tostring(arg) .. "'"); return false end
+        if v == nil then mp_log("WO222-TOGGLE " .. label .. " is " .. (KCD2MP_W222On(name) and "on" or "off")); return true end
+        W222.on[tostring(name)] = v
+        mp_log("WO222-TOGGLE " .. label .. " " .. (v and "on" or "off") .. " -- sent to the agent")
+        KCD2MP_EmitEvent("w222_cfg", tostring(name) .. "=" .. (v and "on" or "off"))
+        return true
+    end
+    function KCD2MP_W222Status()
+        local parts = {}
+        for k, label in pairs(W222.NAMES) do parts[#parts + 1] = label .. "=" .. (KCD2MP_W222On(k) and "on" or "off") end
+        table.sort(parts)
+        mp_log("WO222-STATUS " .. table.concat(parts, " "))
+        KCD2MP_EmitEvent("w222_status", "")
+        return true
+    end
+    -- C (joiner): this machine's engine judged a blow the host's guess had already been applied for -- the guess is given back through
+    -- the soul's own state (one blow, one judge). Never on a dead player (a death is not undone here).
+    function KCD2MP_W222GiveBack(hp, st, npc)
+        local ok, err = pcall(function()
+            local s = player and player.soul
+            if not s then return end
+            local dead = false
+            pcall(function() dead = player.actor and player.actor:IsDead() == true end)
+            if dead then mp_log("WO222-GIVEBACK npc=" .. tostring(npc) .. " skipped: the player is dead"); return end
+            local h0 = s:GetState("health") or 0
+            local s0 = s:GetState("stamina") or 0
+            if (tonumber(hp) or 0) > 0 then s:SetState("health", h0 + tonumber(hp)) end
+            if (tonumber(st) or 0) > 0 then s:SetState("stamina", s0 + tonumber(st)) end
+            mp_log(string.format("WO222-GIVEBACK npc=%s health %.1f -> %.1f stamina %.1f -> %.1f", tostring(npc), h0, s:GetState("health") or -1, s0, s:GetState("stamina") or -1))
+        end)
+        if not ok then mp_log("WO222-GIVEBACK failed: " .. tostring(err)) end
+        return ok
+    end
+    System.AddCCommand("mp_w222_status", "KCD2MP_W222Status()", "WO-222: every WO-222 switch and the DLL's numbers")
+    for k, label in pairs(W222.NAMES) do
+        local fname = "KCD2MP_W222Set_" .. k
+        _G[fname] = function(arg) return KCD2MP_W222Set(k, arg) end
+        System.AddCCommand(label, fname .. "(%line)", "WO-222 " .. (W222.HELP[k] or k) .. " (default on): " .. label .. " on|off")
+    end
+end
+
+-- ===== WO-223: enemies notice the joiner, and fight him on both screens (docs/WO-223-findings.md) =====
+-- Every switch ships on. The agent tells this file the states (KCD2MP_W223Cfg, with the bench's twins applied); a console switch here goes
+-- to the agent, which tells the DLL and this file back. mp_w223_status lists them.
+--
+-- B (the host): why a camp ignored a joiner walking into it, and what this does about it.
+--   * Attention. The game's NPCs attend to a player always (rpg_param PerceptionPriorBoostPlayer) and to another NPC almost never; its
+--     own watch and check behaviours raise an NPC's attention to the player with the relation context PerceptionPriorityBoost. The same
+--     context from a hostile NPC to the joiner's figure makes that NPC's own perception -- its view cone, its view radius, its rays --
+--     attend to the figure; what it then does is the engine's own enemy reaction (the alert, the bark, the draw, the attack, its own
+--     skirmish against the figure). The DLL sets the pairs (wo223.cpp); this file names them, twice a second.
+--   * The gate. An NPC body is seen at the full view radius the moment it is in view, whatever its stance or the light; a player is
+--     not: the engine shrinks the radius by his visibility and stealth skill and needs seconds of clear view that depend on his
+--     conspicuousness, the distance and his skill (C_RPGPerception's recognition data; W223.E below). So the mod keeps that meter for
+--     the joiner, with his OWN values as his own game reads them (sent by his agent on every change), and names the pair a little
+--     before it would be full (nameLeadS); his steps are heard by WO-195B's noise rule. Hostile = the NPC's own relationship to the
+--     figure reads enemy (the game's faction table), or it is in a fight already.
+--   * The hold. Until an NPC's eyes should be free its own perception of the figure is held off (the game's own
+--     XGenAIModule.IgnorePerception, as its behaviours use it): left alone the engine attends to the figure by itself -- a walking
+--     joiner was found at 20 m -- and then sees it as it sees any NPC's body: at once, at the full radius, in the dark as by day.
+--     Measured: the engine DROPS a hold asked for while one runs, a running hold cannot be shortened or ended, and a length must be
+--     written as the game's files write one (a whole number and a unit; a decimal holds nothing). So the beat only plans, per NPC,
+--     the moment its eyes should be free -- the predicted fill of the meter (stepped along his way in at his closing speed) less the
+--     engine's lag from free sight to its alert -- and a fast tick (KCD2MP_W223HoldTick, on the ghost interpolation timer) asks for
+--     each next hold as the last one ends, none longer than what is left until that moment. The pair is named a little earlier, so
+--     the engine attends to it the moment its eyes are free.
+--   * The guard (E, w223_guard). An NPC that is a friend of the host's own player is no enemy of his partner, whatever the faction
+--     table says of the figure (an ally of the host's in a quest): never named, and its perception of the figure held off for good.
+--     And an NPC that is no enemy of the host's own player either way (its relationship to him reads 0: a camp's bandits) does not
+--     fight his partner on sight: the game sets such a camp on a player by its trespass routine, which only a player can be given
+--     (its warnings, its talk, its crime record). So the mod keeps that routine's outcome for the figure: nothing outside the
+--     camp's private ground (the host world's own area label); on it, once such an NPC would recognise or hear a player, an armed
+--     joiner who stands is fought at once ("armed and looks like a threat": the game's own words) and anyone else when the camp's
+--     patience is spent as the game's routine counts it: after its fourth warning (campPatienceS: 30 s from the alert to the
+--     attack, measured on the host's own player crouching in the bench camp), or him coming at the NPC (first had further than 4 m
+--     and now within 2 m, or 10 m nearer than where it first had him). Once one of the camp fights him, all that have him do. Its
+--     warnings to him are not played: they are the player's own script.
+--   * The range. The engine runs full perception only for the NPCs nearest the host's own player (WH_AI_LOD_MaxDetailDistance, 150 m).
+--     While a figure is further from the host than that, the radius is raised to reach it (never above lodMaxM) and put back after.
+-- Log tags: WO223-CFG, WO223-TOGGLE, WO223-STATUS, WO223-RESET, WO223-ENGINE (the game's recognition numbers as read), WO223-GATE (an
+-- NPC named or dropped for a figure, and why), WO223-SPLIT (an enemy left to the host), WO223-EYES (the joiner: a copy's eyes held off the other figures), WO223-CAMP (a camp caught a joiner on its ground), WO223-GUARD (a friend of the host's
+-- held off), WO223-NOTICE (who each enemy noticed first), WO223-LOD (the radius changed); the bench's own, off unless asked for:
+-- WO223-FIG (what the gate read per NPC and beat), WO223-MODEL (the same meter kept for the host's own player).
+do
+    W223 = W223 or {}
+    W223.on = W223.on or {}
+    W223.NAMES = {
+        w223_perceive = "mp_w223_perceive", w223_copy_target = "mp_w223_copy_target", w223_combat_mode = "mp_w223_combat_mode",
+        w223_guard = "mp_w223_guard", w223_notice_log = "mp_w223_notice_log", w223_split = "mp_w223_split",
+    }
+    W223.HELP = {
+        w223_perceive = "B: (host) hostile NPCs notice a joiner's figure as they would notice a player in his place",
+        w223_copy_target = "C: (joiner) a copy fights whom its host NPC fights: the joiner himself when that is his figure",
+        w223_combat_mode = "D: (host) the engine's own combat mode decides a hit reaction; WO-222's offer only for a blow it still reads out of it (off: the engine's word alone)",
+        w223_guard = "E: (both) what the old rules protect stays protected (no assault or crime reaction to a partner's figure)",
+        w223_notice_log = "F: (both) who noticed whom first, and whom each enemy fights on both screens, in the log",
+        w223_split = "B: (host) with both players at an enemy and none on the host yet, a second enemy is left to the host for a moment",
+    }
+    -- scanM: NPCs this near a figure are looked at; keepS: a named NPC stays named this long after it last passed the gate;
+    -- lodNearM: a figure nearer the host than this needs no wider radius; lodPadM: the radius reaches this far past the figure;
+    -- lodMaxM: never wider than this; lodFarN: the detail budget while the radius is raised (the engine's own is kept otherwise).
+    -- closeM: this near he is noticed whichever way the NPC looks (the host's own player, crouching at night behind a bandit: 1.6 m).
+    W223.P = W223.P or { scanM = 45.0, keepS = 4.0, lodNearM = 100.0, lodPadM = 60.0, lodMaxM = 450.0, lodFarN = 120, stealthFreshS = 20.0,
+                         soundEveryS = 0.5, soundMin = 0.02, closeM = 1.6, skillMax = 30, maxStepS = 1.5,
+                         -- The scans' idle rate: after quietAfter beats in which no scan met an enemy of a figure's (or a friend
+                         -- of the host's it holds off), the scans run on every quietEvery-th beat only (1 s); the first enemy met
+                         -- puts them back on every beat. 45 m is 9 s of a sprint and 4 s of a gallop: nothing is named later for it.
+                         quietAfter = 6, quietEvery = 2,
+                         -- The notice log reads the gate's own scan for a figure, and for the host's own player too while he
+                         -- stands within noticeShareM of a figure (one query a beat for a pair that walks together, not three).
+                         noticeShareM = 15.0,
+                         -- The hold (the engine drops a hold asked for while one runs, and none can be ended early; a length is
+                         -- written as the game's own files write one: a whole number and a unit -- '500ms', '5s'):
+                         holdMaxS = 3.0,    -- no hold longer than this (what a change of his pace can cost)
+                         holdNearS = 1.2,   -- ... and none longer than this once its eyes are due within the look-ahead
+                         holdMinS = 0.1,    -- none shorter than this
+                         planFreshS = 1.5,  -- a plan the beat has not renewed for this long holds nothing any more
+                         freeLagS = 0.6,    -- its eyes are free this long before the meter's predicted fill (the engine's alert
+                                            -- follows free sight of a named body by 0.6 .. 1.1 s; the host's own alert trails the meter)
+                         lookS = 4.0,       -- how far ahead the meter is stepped (the longest hold and the lag fit inside)
+                         nameLeadS = 1.75,  -- named this long before the meter fills: the pair is set before its eyes are free
+                         friendHoldS = 60.0, -- E: a friend of the host's is held off a minute at a time
+                         campCatchLeadS = 0.25, -- a camp has "caught" a joiner it will not fight at once when the meter is this near full
+                         campNearHoldM = 4.0, campNearHoldS = 0.8, -- a caught joiner this near a camp NPC: shorter holds (he may come at it)
+                         eyesHoldS = 1.5,   -- C.2 (the joiner): a copy's eyes are held off the other players' figures this long at a time
+                         eyesFreshS = 3.0,  -- ... while the agent keeps naming it (once a second); unnamed this long, nothing is held
+                         splitHostM = 12.0, -- B.3 (w223_split): the host's own player this near an enemy the figure would be named for ...
+                         splitHoldS = 5.0,  -- ... with no enemy on him yet: that enemy is left to him this long at most
+                         splitForgetS = 20.0, -- a split not asked for this long starts again
+                         splitCallM = 15.0, -- ... and while an enemy fights the figure, one alert enemy this near the host is called on him
+                         splitCallClearM = 12.0, -- (one not yet alert: this near, with a clear line to him)
+                         splitCallAgainS = 3.0, splitCallMax = 2, -- a second call, to another enemy, when the first brought nothing
+                         splitCallKeepS = 8.0, -- an enemy called on the host is not named for the figure this long (its eyes held off him)
+                         hostModel = false, -- the bench's calibration log (WO223-MODEL: the same meter for the host's own player)
+                         gateLog = false,   -- the bench's gate log (WO223-FIG: what the gate read per NPC and beat)
+                         campPatienceS = 30.0, -- a camp that caught him on its ground and does not fight him at once does after this long (the
+                                               -- game's routine: after its fourth warning; measured on the host's own player: 29.9 s)
+                         campPatienceArmedS = 30.0, -- ... armed but crouching: the same (that measurement)
+                         campNearM = 2.0, campNearFromM = 4.0, campAdvanceM = 10.0, -- ... or at once when he comes at the NPC
+                         campForgetS = 60.0,   -- off its ground this long, the camp's count of him starts again (the game's own pause)
+                         maxClosing = 8.0,  -- m/s: no player closes faster on foot
+                         ray = "one",       -- the line of sight in the meter: "one" (WO-139's line from the NPC's eyes to his chest: the
+                                            -- form that fills when the engine alerts to the host's own player, measured), "any" (any of six
+                                            -- lines from standing or sitting eyes to his head, chest or knees), "none"
+                         visTerm = false }  -- a visibility-above-0 factor on the seconds of clear view: the game's code has one, but its
+                                            -- alert of the host's own player comes 0.8 s later than a meter with it (measured): off
+    -- The engine's own rule for a player (the numbers are the game's parameter object's, read by the DLL; these are this build's, kept
+    -- when nothing was read):
+    --   the radius an NPC sees him at = max(minR, its view radius x (his visibility below 0: 1 - vis / minVis, held in 0..1)
+    --                                       x (1 - skR x his stealth skill as a fraction));
+    --   the seconds of clear view it needs = (tP + his conspicuousness x (tConPos above 0, tConNeg below)) x curve(distance / radius)
+    --                                       x (1 + skT x skill fraction); nearer than minR: none;
+    --                                       (with P.visTerm also x (his visibility above 0: 1 - vis / maxVis): off, see P)
+    --   the curve = the engine's gain function (0 at the NPC's feet, 1 at the edge of the radius, steep in the middle);
+    --   out of view what it has gathered falls by `decay` a second.
+    -- For an NPC's body the engine multiplies the time by npcMod (0): a body is recognised the moment it is in view.
+    W223.E = W223.E or { minR = 2.5, minVis = -2.0, tP = 4.0, tConPos = -2.0, tConNeg = -4.0, gain = 0.1, decay = -0.5, npcMod = 0.0,
+                         skT = 0.6, skR = 0.3, maxVis = 3.5, src = "built-in" }
+    W223.meter = W223.meter or {}
+    W223.figAt = W223.figAt or {}
+    W223.stealth = W223.stealth or {}
+    W223.att = W223.att or {}
+    W223.lastSent = W223.lastSent or {}
+    W223.soundAt = W223.soundAt or {}
+    W223.stats = W223.stats or { ticks = 0, figures = 0, gateIn = 0, gateOut = 0, sounds = 0, lodChanges = 0, stealthIn = 0, sends = 0 }
+    function KCD2MP_W223On(name)
+        local v = W223.on[tostring(name)]
+        if v == nil then return true end
+        return v
+    end
+    function KCD2MP_W223Cfg(list)
+        local n = 0
+        for kv in string.gmatch(tostring(list or ""), "[^,]+") do
+            local k, v = string.match(kv, "^%s*([%w_]+)=(%a+)%s*$")
+            if k and W223.NAMES[k] then W223.on[k] = (v == "on"); n = n + 1 end
+        end
+        if n > 0 and not W223.told then
+            W223.told = true
+            local parts = {}
+            for k in pairs(W223.NAMES) do parts[#parts + 1] = k .. "=" .. (KCD2MP_W223On(k) and "on" or "off") end
+            table.sort(parts)
+            mp_log("WO223-CFG " .. table.concat(parts, " "))
+        end
+        return true
+    end
+    function KCD2MP_W223Set(name, arg)
+        local label = W223.NAMES[tostring(name)]
+        if not label then mp_log("WO223-TOGGLE unknown switch '" .. tostring(name) .. "'"); return false end
+        local v = KCD2MP_Wo122ParseBool(arg)
+        if v == "bad" then mp_log(label .. ": expected on|off, got '" .. tostring(arg) .. "'"); return false end
+        if v == nil then mp_log("WO223-TOGGLE " .. label .. " is " .. (KCD2MP_W223On(name) and "on" or "off")); return true end
+        W223.on[tostring(name)] = v
+        mp_log("WO223-TOGGLE " .. label .. " " .. (v and "on" or "off") .. " -- sent to the agent")
+        KCD2MP_EmitEvent("w223_cfg", tostring(name) .. "=" .. (v and "on" or "off"))
+        return true
+    end
+    function KCD2MP_W223Status()
+        local parts = {}
+        for k, label in pairs(W223.NAMES) do parts[#parts + 1] = label .. "=" .. (KCD2MP_W223On(k) and "on" or "off") end
+        table.sort(parts)
+        local s = W223.stats
+        mp_log(string.format("WO223-STATUS %s | host ticks=%d figures=%d named=%d dropped=%d holds=%d sounds=%d stealth_in=%d sends=%d detail_radius=%s (changes %d) numbers=%s late_beats=%d guarded=%d camps_caught=%d left_to_the_host=%d called_on_the_host=%d idle_beats=%d | joiner copies_with_eyes_held=%d eye_holds=%d",
+            table.concat(parts, " "), s.ticks, s.figures, s.gateIn, s.gateOut, s.holds or 0, s.sounds, s.stealthIn, s.sends, tostring(W223.lodNow or "engine"), s.lodChanges,
+            tostring(W223.E and W223.E.src), s.lateBeats or 0, s.guarded or 0, s.caught or 0, s.splits or 0, s.calls or 0, s.idleBeats or 0, s.eyesCopies or 0, s.eyes or 0))
+        KCD2MP_EmitEvent("w223_status", "")
+        return true
+    end
+
+    -- the host of a shared world (the same test as WO-131's perception rule)
+    function KCD2MP_W223Host()
+        return KCD2MP.hitSensorOn == true and KCD2MP.w122 ~= nil and KCD2MP.w122.sharedWorld == true
+    end
+
+    -- The agent (host): a joiner's own stealth snapshot (WO-195's text: c=,l=,v=,n=,s=,k=), as his own game reads it.
+    function KCD2MP_W223Stealth(src, text)
+        local c = KCD2MP_W195ParseStealth(tostring(text or ""))
+        if not c.known then return false end
+        W223.stealth[tostring(src)] = { text = tostring(text), at = os.clock() }
+        W223.stats.stealthIn = W223.stats.stealthIn + 1
+        return true
+    end
+
+    -- pure: the detail radius wanted for a furthest figure `far` metres from the host's player (base = the engine's own).
+    function KCD2MP_W223LodWant(far, base, P)
+        if far <= P.lodNearM or far + P.lodPadM > P.lodMaxM then return base end   -- near: nothing to do; beyond the cap: nothing to gain
+        return math.max(base, math.ceil((far + P.lodPadM) / 30) * 30)
+    end
+
+    -- The engine's own radius for full NPC perception, raised to reach a figure the host's player is far from, put back after.
+    function KCD2MP_W223Lod(far)
+        local W, P = W223, W223.P
+        if not W.lodBaseM then
+            pcall(function() W.lodBaseM = tonumber(System.GetCVar("WH_AI_LOD_MaxDetailDistance")) end)
+            pcall(function() W.lodBaseN = tonumber(System.GetCVar("WH_AI_LOD_MaxCountDetail")) end)
+            if not (W.lodBaseM and W.lodBaseN and W.lodBaseM > 0 and W.lodBaseN > 0) then W.lodBaseM, W.lodBaseN = nil, nil; return false end
+            W.lodNow = W.lodBaseM
+        end
+        local want = KCD2MP_W223LodWant(far, W.lodBaseM, P)
+        -- widened at once, narrowed only by two steps or more (a figure walking a boundary does not flip it)
+        if want == W.lodNow or (want < W.lodNow and want > W.lodBaseM and W.lodNow - want < 60) then return true end
+        local ok = pcall(function()
+            System.SetCVar("WH_AI_LOD_MaxDetailDistance", tostring(want))
+            System.SetCVar("WH_AI_LOD_MaxCountDetail", tostring(want > W.lodBaseM and math.max(W.lodBaseN, P.lodFarN) or W.lodBaseN))
+        end)
+        mp_log(string.format("WO223-LOD the engine's full-detail radius %s -> %s m (a figure %.0f m from the host's player; the engine's own is %s m, %s NPCs) %s",
+            tostring(W.lodNow), tostring(want), far, tostring(W.lodBaseM), tostring(W.lodBaseN), ok and "" or "FAILED"))
+        if ok then W.lodNow = want; W.stats.lodChanges = W.stats.lodChanges + 1 end
+        return ok
+    end
+
+    -- Is this NPC hostile to the figure by the game's own faction table (its relationship to the figure's soul reads enemy)?
+    -- Second result, with the guard on: "friend" -- it reads enemy to the figure but is a friend of the host's own player (kept out);
+    -- "camp" -- it is no enemy of the host's own player either way (0): it fights his partner as the game's camp routine fights a
+    -- player, not on sight.
+    function KCD2MP_W223Hostile(e, figW)
+        local r, rp = nil, nil
+        pcall(function() r = tonumber(e.soul:GetRelationship(figW)) end)
+        if player and player.this then pcall(function() rp = tonumber(e.soul:GetRelationship(player.this.id)) end) end
+        if r ~= nil and r < 0 then
+            if rp ~= nil and KCD2MP_W223On("w223_guard") then
+                if rp > 0 then return false, "friend" end
+                if rp == 0 then return true, "camp" end
+            end
+            return true
+        end
+        -- an animal that hunts the host's own player hunts a player: the figure's faction is not in the animals' table (it reads neutral)
+        if KCD2MP_W136IsAnimalClass(e.class) then return rp ~= nil and rp < 0 end
+        return false
+    end
+
+    -- The agent (host): the engine's recognition numbers as the DLL read them ("minR=..,minVis=..,..."); refused unless all are there.
+    function KCD2MP_W223Engine(text)
+        local E = {}
+        for k, v in string.gmatch(tostring(text or ""), "(%a+)=(%-?[%d%.]+)") do E[k] = tonumber(v) end
+        for _, k in ipairs({ "minR", "minVis", "tP", "tConPos", "tConNeg", "gain", "decay", "npcMod", "skT", "skR" }) do
+            if type(E[k]) ~= "number" then return false end
+        end
+        if not (E.minR > 0 and E.minVis < 0 and E.tP > 0 and E.gain > 0 and E.gain < 1) then return false end
+        if not (type(E.maxVis) == "number" and E.maxVis > 0) then E.maxVis = 3.5 end   -- a DLL that does not send it yet
+        E.src = "engine"
+        local was = W223.E
+        W223.E = E
+        if was.src ~= "engine" then
+            mp_log(string.format("WO223-ENGINE the gate uses the engine's own numbers: min radius %.2f m, visibility floor %.2f and ceiling %.2f, time %.2f s (con x %.2f / x %.2f), gain %.3f, decay %.2f /s, skill: time x %.2f, radius x %.2f",
+                E.minR, E.minVis, E.maxVis, E.tP, E.tConPos, E.tConNeg, E.gain, E.decay, E.skT, E.skR))
+        end
+        return true
+    end
+
+    -- pure: the engine's bias and gain curves
+    function KCD2MP_W223Bias(x, g)
+        if g <= 0 then return 0 end
+        if g >= 1 then return 1 end
+        return x / ((1 / g - 2) * (1 - x) + 1)
+    end
+    function KCD2MP_W223Curve(rel, g)
+        if rel < 0.5 then return KCD2MP_W223Bias(2 * rel, g) * 0.5 end
+        return KCD2MP_W223Bias(2 * rel - 1, 1 - g) * 0.5 + 0.5
+    end
+    -- pure: the radius (m) at which an NPC whose view radius is vir sees a player of visibility vis and stealth skill fraction sk
+    function KCD2MP_W223ViewR(vir, vis, sk, E)
+        local f = 1
+        if vis < 0 then f = math.max(0, math.min(1, 1 - vis / E.minVis)) end
+        return math.max(E.minR, vir * f * (1 - math.max(0, math.min(1, sk * E.skR))))
+    end
+    -- pure: the seconds of clear view at d metres (R = the radius above) an NPC needs to recognise him (vis = his visibility, nil = 0);
+    -- 0 = at once
+    function KCD2MP_W223RecogT(d, R, con, sk, E, vis)
+        if d <= E.minR then return 0 end
+        local t = (E.tP + con * (con > 0 and E.tConPos or E.tConNeg)) * KCD2MP_W223Curve(math.min(1, d / math.max(0.01, R)), E.gain)
+        if vis and vis > 0 then t = t * math.max(0, math.min(1, 1 - vis / (E.maxVis or 3.5))) end
+        return math.max(0, t * (1 + sk * E.skT))
+    end
+    -- pure: one step of an NPC's recognition of him: m (0..1) after dt seconds in or out of view at d metres
+    function KCD2MP_W223Meter(m, dt, inView, d, R, con, sk, E, vis)
+        if not inView then return math.max(0, m - math.abs(E.decay) * dt) end
+        local t = KCD2MP_W223RecogT(d, R, con, sk, E, vis)
+        if t <= 0.001 then return 1 end
+        return math.min(1, m + dt / t)
+    end
+
+    -- pure: will the meter be full within L seconds? He closes on the NPC at `closing` m/s (0 = he stands or walks away): the meter
+    -- is stepped along his way in, a tenth of a second at a time, gathering while he is inside its reach (R) with the angle as it
+    -- is now (the seconds it needs fall steeply in the middle of the reach: one value for the whole look-ahead named him too early).
+    function KCD2MP_W223FillWithin(L, m, d, closing, R, angOk, con, sk, E, vis)
+        return KCD2MP_W223FillIn(L, m, d, closing, R, angOk, con, sk, E, vis) ~= nil
+    end
+    -- pure: the seconds until the meter is full, looking L seconds ahead (nil: not within L)
+    function KCD2MP_W223FillIn(L, m, d, closing, R, angOk, con, sk, E, vis)
+        if m >= 1 then return 0 end
+        if not (angOk and R > 0) then return nil end
+        local c = math.max(0, closing)
+        local steps = math.max(1, math.ceil(L / 0.1 - 0.001))
+        local h = L / steps
+        local dd = d
+        for i = 1, steps do
+            dd = math.max(0, dd - c * h * 0.5)   -- where he is in the middle of the step
+            if dd <= R then
+                local t = KCD2MP_W223RecogT(dd, R, con, sk, E, vis)
+                if t <= 0.001 then return (i - 1) * h end
+                m = m + h / t
+                if m >= 1 then return i * h end
+            end
+            dd = math.max(0, dd - c * h * 0.5)
+        end
+        return nil
+    end
+    -- The fast tick (the ghost interpolation timer, every 20 ms; the beat too): every planned NPC whose eyes are not free yet is
+    -- asked for a hold, no longer than what is left until its eyes should be free. The engine drops a hold asked for while one runs,
+    -- so of all these only the one right after a hold's end is taken: the NPC is un-held for one tick at most.
+    -- C.2 (w223_copy_target, the joiner). On this screen a copy of the host's NPC has a brain of its own, and another player's
+    -- figure that fights it is the enemy that brain picks: the host's NPC turned to this player, and its copy went on fighting the
+    -- figure -- for 7 to 100 s in the swap scene, through twenty rounds of ending its fight and engaging it again (WO-210's repair:
+    -- its brain picked the figure again each time). What a brain cannot perceive it cannot pick: while the host's NPC fights this
+    -- player (the agent names those copies once a second, from the host's opponent stream), the copy's own perception of every
+    -- other player's figure is held off, eyesHoldS at a time (the same hold as the host's gate; a hold cannot be ended early, so
+    -- one lapses at most that long after its host NPC turned away again).
+    --   WO223-EYES npc=<n> its host NPC fights you: its own eyes are held off <k> other figure(s)
+    --   WO223-EYES npc=<n> no longer (after <s> s)
+    function KCD2MP_W223CopyEyes(list)
+        local W = W223
+        W.eyes = W.eyes or { rows = {}, at = 0 }
+        local E = W.eyes
+        local now = os.clock()
+        E.at = now
+        local want = {}
+        if KCD2MP_W223On("w223_copy_target") then
+            for nm in string.gmatch(tostring(list or ""), "[^,]+") do want[nm] = true end
+        end
+        for nm, row in pairs(E.rows) do
+            if not want[nm] then
+                E.rows[nm] = nil
+                if KCD2MP_W223On("w223_notice_log") then mp_log(string.format("WO223-EYES npc=%s no longer (after %.1f s)", nm, now - row.since)) end
+            end
+        end
+        for nm in pairs(want) do
+            if not E.rows[nm] then E.rows[nm] = { since = now, to = {} } end
+        end
+        return KCD2MP_W223CopyEyesTick(now)
+    end
+    function KCD2MP_W223CopyEyesTick(now)
+        local W, P = W223, W223.P
+        local E = W.eyes
+        if not (E and next(E.rows)) then return 0 end
+        now = now or os.clock()
+        if now - E.at > P.eyesFreshS then E.rows = {}; return 0 end   -- the agent stopped naming them: nothing is held any more
+        if not (XGenAIModule and XGenAIModule.IgnorePerception and XGenAIModule.GetMyWUID and KCD2MP.ghosts) then return 0 end
+        local n = 0
+        local text = string.format("%dms", math.floor(P.eyesHoldS * 1000 + 0.5))
+        for nm, row in pairs(E.rows) do
+            local e = System.GetEntityByName(nm)
+            local ew = nil
+            if e then pcall(function() ew = XGenAIModule.GetMyWUID(e) end) end
+            if ew then
+                local k = 0
+                for id, g in pairs(KCD2MP.ghosts) do
+                    local fig = g and g.entity
+                    if fig then
+                        k = k + 1
+                        if (row.to[id] or -1) - now <= 0.02 then   -- the last hold has run out (one asked for while it runs is dropped)
+                            local fw = nil
+                            pcall(function() fw = XGenAIModule.GetMyWUID(fig) end)
+                            if fw and pcall(XGenAIModule.IgnorePerception, ew, fw, text, false, false) then
+                                row.to[id] = now + P.eyesHoldS
+                                n = n + 1
+                            end
+                        end
+                    end
+                end
+                if not row.told and k > 0 then
+                    row.told = true
+                    W.stats.eyesCopies = (W.stats.eyesCopies or 0) + 1
+                    if KCD2MP_W223On("w223_notice_log") then
+                        mp_log(string.format("WO223-EYES npc=%s its host NPC fights you: its own eyes are held off %d other figure(s)", nm, k))
+                    end
+                end
+            end
+        end
+        if n > 0 then W.stats.eyes = (W.stats.eyes or 0) + n end
+        return n
+    end
+
+    function KCD2MP_W223HoldTick(now)
+        local W, P = W223, W223.P
+        if W.eyes then KCD2MP_W223CopyEyesTick(now) end   -- C.2: the joiner's own holds, at the same pace
+        if not W.plan then return 0 end
+        now = now or os.clock()
+        W.holdTickAt = now
+        local n = 0
+        for fn, plan in pairs(W.plan) do
+            local figAI = W.planFig and W.planFig[fn]
+            if figAI then
+                for _, row in pairs(plan) do
+                    if now - row.at <= P.planFreshS then
+                        local text = row.maxText
+                        if row.freeAt then
+                            local left = row.freeAt - now
+                            if left < P.holdMinS then text = nil
+                            elseif left < row.maxS then text = string.format("%dms", math.floor(left * 1000 + 0.5)) end
+                        end
+                        if text and pcall(XGenAIModule.IgnorePerception, row.ew, figAI, text, false, false) then n = n + 1 end
+                    end
+                end
+            end
+        end
+        if n > 0 then W.stats.holds = (W.stats.holds or 0) + n end
+        return n
+    end
+
+    -- Is any line from the NPC's eyes (standing, or sitting at a fire) to his head, his chest or his knees free of anything solid?
+    function KCD2MP_W223Los(npc, target, tp, crouch)
+        local np = W139.pos(npc)
+        if not (np and tp) then return false end
+        local tops = crouch and { 1.0, 0.6, 0.3 } or { 1.65, 1.1, 0.4 }
+        for _, ez in ipairs({ 1.6, 1.0 }) do
+            for _, tz in ipairs(tops) do
+                local dx, dy, dz = tp.x - np.x, tp.y - np.y, (tp.z + tz) - (np.z + ez)
+                local d = math.sqrt(dx * dx + dy * dy + dz * dz)
+                local hits = nil
+                pcall(function() hits = Physics.RayWorldIntersection({ x = np.x, y = np.y, z = np.z + ez }, { x = dx, y = dy, z = dz }, 1, ent_all, npc.id) end)
+                if type(hits) ~= "table" or #hits == 0 then return true end
+                local h = hits[1]
+                local hitE = nil
+                pcall(function() hitE = h.entity end)
+                if (target and hitE == target) or (tonumber(h.dist) or 0) >= d - 0.5 then return true end
+            end
+        end
+        return false
+    end
+    -- the meter's line of sight by P.ray
+    function KCD2MP_W223Clear(npc, target, tp, crouch)
+        local ray = W223.P.ray
+        if ray == "one" then return KCD2MP_W139Los(npc, target, tp) end
+        if ray == "any" then return KCD2MP_W223Los(npc, target, tp, crouch) end
+        return true
+    end
+
+    -- Calibration (the bench; off unless a test sets W223.P.hostModel): the same meter kept for the HOST's own player, logged every
+    -- beat for the NPCs that have him near their reach -- the engine's own alert of him is the yardstick. m = the rule as the gate
+    -- uses it; m_plain = the same without the visibility-above-0 term. Reads only; nothing is named or held.
+    function KCD2MP_W223HostModel(now)
+        local W, P, E = W223, W223.P, W223.E
+        local pp = W139.pos(player)
+        if not pp then return 0 end
+        local ctx = KCD2MP_W195ParseStealth(KCD2MP_W195Stealth())
+        local sk = math.max(0, math.min(1, (ctx.skill >= 0 and ctx.skill or 0) / P.skillMax))
+        local con = ctx.con > -99 and ctx.con or 0
+        local vis = ctx.vis > -99 and ctx.vis or 0
+        W.hostMeter = W.hostMeter or {}
+        local dt = math.max(0, math.min(P.maxStepS, now - (W.hostAt or now)))
+        W.hostAt = now
+        local ents = {}
+        pcall(function() ents = System.GetEntitiesInSphere(pp, P.scanM) or {} end)
+        local n = 0
+        for _, e in ipairs(ents) do
+            if e ~= player and e.soul and (e.class == "NPC" or e.class == "NPC_Female") and not mp_is_mod_entity(e) then
+                local nm = nil
+                pcall(function() nm = e:GetName() end)
+                local dead = false
+                pcall(function() dead = e.actor and e.actor:IsDead() == true end)
+                local np = nm and not dead and W139.pos(e)
+                if np then
+                    local d = math.sqrt((pp.x - np.x) ^ 2 + (pp.y - np.y) ^ 2 + (pp.z - np.z) ^ 2)
+                    local asleep = KCD2MP_W195IsAsleep(e, nm)
+                    local vir, fov = KCD2MP_W195NpcSight(e)
+                    local R = asleep and 0 or KCD2MP_W223ViewR(vir or KCD2MP.w195.P.baseM, vis, sk, E)
+                    local ang = R > 0 and KCD2MP_W139AngleTo(e, pp) or nil
+                    local angOk = R > 0 and (ang == nil or ang <= ((fov or KCD2MP.w195.P.fovDeg) / 2) + KCD2MP.w195.P.fovPadDeg)
+                    local inView = angOk and d <= R
+                    local row = W.hostMeter[nm]
+                    if not row then row = { a = 0, b = 0 }; W.hostMeter[nm] = row end
+                    row.a = KCD2MP_W223Meter(row.a, dt, inView, d, R, con, sk, E, vis)
+                    row.b = KCD2MP_W223Meter(row.b, dt, inView, d, R, con, sk, E, 0)
+                    if d <= R + 6 or row.a > 0 or row.b > 0 then
+                        n = n + 1
+                        local l1, l6 = false, false
+                        if d <= R + 6 then l1 = KCD2MP_W139Los(e, player, pp); l6 = KCD2MP_W223Los(e, player, pp, ctx.crouch) end
+                        mp_log(string.format("WO223-MODEL npc=%s d=%.1f R=%.1f vir=%.1f ang=%.0f fov=%.0f in_view=%d m=%.2f m_plain=%.2f vis=%.2f con=%.2f skill=%d asleep=%d los1=%d los_any=%d crouch=%d",
+                            nm, d, R, vir or -1, ang or -1, fov or -1, inView and 1 or 0, row.a, row.b, vis, con, ctx.skill, asleep and 1 or 0,
+                            l1 and 1 or 0, l6 and 1 or 0, ctx.crouch and 1 or 0))
+                    end
+                end
+            end
+        end
+        return n
+    end
+
+    -- One figure: the hostile NPCs near it that would see or hear a player with the joiner's own values -> named for the DLL.
+    -- B.3 (w223_split, the host). Two players walk into a camp together: the figure is named for the first enemy that would
+    -- recognise him, and then for the second -- and both took him, while the host's own player stood beside him with no enemy for
+    -- ten seconds and more (five of ten two-player runs). One enemy on the figure is enough while the host has none: an enemy
+    -- the figure would now be named for (by sight, not by ear or at arm's length) is not named, and its eyes stay held off him,
+    -- while the host's own player stands within splitHostM of it, upright, and the game says nothing is after him
+    -- (IsInCombatDanger) -- for splitHoldS at most. Its own perception then has only the host's player to go by.
+    --   WO223-SPLIT figure=<n> npc=<n> left to the host: he stands <m> m from it with no enemy on him (<k> on the figure)
+    --   WO223-SPLIT figure=<n> over after <s> s: <the host has an enemy on him | its time is up>
+    function KCD2MP_W223SplitHold(fn, nm, np, now, namedN)
+        local W, P = W223, W223.P
+        if not (KCD2MP_W223On("w223_split") and namedN >= 1 and np and (P.splitHoldS or 0) > 0) then return false end
+        if not (player and player.soul and player.soul.IsInCombatDanger and player.GetWorldPos) then return false end
+        W.split = W.split or {}
+        local s = W.split[fn]
+        if s and (now - s.last) > P.splitForgetS then s = nil; W.split[fn] = nil end
+        if s and s.over then return false end
+        local pp = nil
+        pcall(function() pp = player:GetWorldPos() end)
+        if not pp then return false end
+        local hd = math.sqrt((pp.x - np.x) ^ 2 + (pp.y - np.y) ^ 2 + (pp.z - np.z) ^ 2)
+        if hd > P.splitHostM or KCD2MP.playerSneaking == true then return false end
+        local danger = false
+        pcall(function() danger = player.soul:IsInCombatDanger() == true end)
+        local why = (danger and "the host has an enemy on him") or ((s and now - s.since >= P.splitHoldS) and "its time is up") or nil
+        if why then
+            if s then
+                s.over = true; s.last = now
+                if KCD2MP_W223On("w223_notice_log") then mp_log(string.format("WO223-SPLIT figure=%s over after %.1f s: %s", fn, now - s.since, why)) end
+            end
+            return false
+        end
+        if not s then s = { since = now, told = {} }; W.split[fn] = s end
+        s.last = now
+        if not s.told[nm] then
+            s.told[nm] = true
+            W.stats.splits = (W.stats.splits or 0) + 1
+            if KCD2MP_W223On("w223_notice_log") then
+                mp_log(string.format("WO223-SPLIT figure=%s npc=%s left to the host: he stands %.1f m from it with no enemy on him (%d on the figure)", fn, nm, hd, namedN))
+            end
+        end
+        return true
+    end
+
+    -- B.3, the camp's call (w223_split, the host). A fight with the host's own player pulls the rest of a camp in within a second;
+    -- a fight with the figure tells its mates nothing about the host, whom each must recognise by the engine's own timer -- 5 to
+    -- 9 s after the fight's start in four two-player runs of ten, with the hold above alone. So while an enemy fights the figure
+    -- and the game says nothing is after the host's own player (upright, alive): ONE enemy of the figure's that fights nobody yet,
+    -- within splitCallM of the host, that the engine says is alert (or that stands within splitCallClearM with a clear line to
+    -- him), is sent the game's own attack call at him ('crime:attackInitiatedByConcept', the inbox its own trees use). A camp NPC
+    -- (no enemy of the host's on sight) only where the camp's own rule fights a player at once: armed, on its private ground.
+    -- A second call goes to another enemy when the first brought nothing in splitCallAgainS; no more in that fight.
+    --   WO223-SPLIT figure=<n> npc=<n> called on the host: he stands <m> m from it (<alert|in clear view>; <why it may>) with no
+    --               enemy on him while <k> fight the figure sent=<b>
+    -- Was this enemy called on the host a moment ago (it is then no enemy of the figure's for splitCallKeepS: not named, held off)?
+    function KCD2MP_W223Called(fn, nm, now)
+        local c = W223.call and W223.call[fn]
+        local at = c and c.tried[nm]
+        return at ~= nil and (now - at) <= (W223.P.splitCallKeepS or 0) and KCD2MP_W223On("w223_split")
+    end
+
+    function KCD2MP_W223SplitCall(fn, now, cands, figFights)
+        local W, P = W223, W223.P
+        if not (KCD2MP_W223On("w223_split") and (P.splitCallM or 0) > 0) then return nil end
+        W.call = W.call or {}
+        local c = W.call[fn]
+        if (figFights or 0) < 1 then
+            if c and now - c.last > P.splitForgetS then W.call[fn] = nil end
+            return nil
+        end
+        if not c then c = { n = 0, tried = {}, last = now }; W.call[fn] = c end
+        c.last = now
+        if c.n >= P.splitCallMax or (c.at and now - c.at < P.splitCallAgainS) then return nil end
+        if not (player and player.this and player.soul and player.soul.IsInCombatDanger and player.GetWorldPos) then return nil end
+        if KCD2MP.playerSneaking == true then return nil end
+        local danger, dead = false, false
+        pcall(function() danger = player.soul:IsInCombatDanger() == true end)
+        pcall(function() dead = player.actor ~= nil and player.actor:IsDead() == true end)
+        if danger or dead then return nil end
+        local pp = nil
+        pcall(function() pp = player:GetWorldPos() end)
+        if not pp then return nil end
+        local armed, ground = false, nil
+        pcall(function() armed = player.human ~= nil and player.human:IsWeaponDrawn() == true end)
+        local best, bestD, bestWhy = nil, nil, nil
+        for _, k in ipairs(cands or {}) do
+            if k.np and not c.tried[k.nm] then
+                local hd = math.sqrt((pp.x - k.np.x) ^ 2 + (pp.y - k.np.y) ^ 2 + (pp.z - k.np.z) ^ 2)
+                local may = hd <= P.splitCallM
+                if may and k.camp then
+                    if ground == nil then ground = KCD2MP_W157AreaAt(pp) == "private" end
+                    may = armed and ground
+                end
+                if may and (not bestD or hd < bestD) then
+                    local why = KCD2MP_W223Alert(k.e) and "alert"
+                        or ((hd <= P.splitCallClearM and KCD2MP_W223Los(k.e, player, pp, false)) and "in clear view" or nil)
+                    if why then best, bestD, bestWhy = k, hd, why end
+                end
+            end
+        end
+        if not best then return nil end
+        local t = W139.stim("crime:attackInitiatedByConcept")
+        local ok = false
+        if t then
+            t.target = player.this.id
+            t.priorityTarget = true
+            ok = W139.send(best.e, "crime:attackInitiatedByConcept", t) == true
+        end
+        c.tried[best.nm] = now; c.n = c.n + 1; c.at = now
+        if ok then
+            W.stats.calls = (W.stats.calls or 0) + 1
+            -- the DLL pins it to the host's own player with the game's own forced target for a few seconds: the call alone made it
+            -- join the fight, and the fight's enemy was the figure (1 called enemy of 9 took the host within 5 s)
+            KCD2MP_EmitEvent("w223_call", best.nm)
+        end
+        if KCD2MP_W223On("w223_notice_log") then
+            mp_log(string.format("WO223-SPLIT figure=%s npc=%s called on the host: he stands %.1f m from it (%s; %s) with no enemy on him while %d fight the figure sent=%s",
+                fn, best.nm, bestD, bestWhy, best.camp and "armed on its ground" or "its enemy", figFights, tostring(ok)))
+        end
+        return best.nm
+    end
+
+    function KCD2MP_W223Figure(id, fig, fn, fp, now)
+        local W, P = W223, W223.P
+        local st = W.stealth[id]
+        local ctx = nil
+        if st and (now - st.at) < P.stealthFreshS then ctx = KCD2MP_W195ParseStealth(st.text) end
+        if not (ctx and ctx.known) then ctx = KCD2MP_W195AvatarCtx(id) or KCD2MP_W195ParseStealth("") end
+        local env = KCD2MP_W195Env(fp)
+        local figW = nil
+        pcall(function() figW = fig.this.id end)
+        if not figW then return 0 end
+        local set = W.att[fn]
+        if not set then set = {}; W.att[fn] = set end
+        local meter = W.meter[fn]
+        if not meter then meter = {}; W.meter[fn] = meter end
+        local E = W.E
+        local dt = math.max(0, math.min(P.maxStepS, now - (W.figAt[fn] or now)))
+        local stepS = now - (W.figAt[fn] or now)
+        if W.figAt[fn] and stepS > 1.2 then W.stats.lateBeats = (W.stats.lateBeats or 0) + 1 end
+        W.figAt[fn] = now
+        W.dprev = W.dprev or {}
+        local dprev, dnow = W.dprev[fn] or {}, {}
+        local own = st ~= nil and (now - st.at) < P.stealthFreshS
+        local sk = math.max(0, math.min(1, (ctx.skill >= 0 and ctx.skill or 0) / P.skillMax))
+        local con = ctx.con > -99 and ctx.con or 0
+        local _, noiseM = KCD2MP_W195Reach(ctx, env, nil)
+        local figAI = nil
+        if (P.holdMaxS or 0) > 0 and XGenAIModule and XGenAIModule.GetMyWUID and XGenAIModule.IgnorePerception then
+            pcall(function() figAI = XGenAIModule.GetMyWUID(fig) end)
+        end
+        W.plan = W.plan or {}
+        W.planFig = W.planFig or {}
+        local plan = W.plan[fn]
+        if not plan then plan = {}; W.plan[fn] = plan end
+        W.planFig[fn] = figAI
+        -- one NPC's row of the plan: when its eyes should be free of the hold (nil: not yet known -- held on), the longest hold
+        local function planRow(e, nm, freeAt, maxS)
+            if not figAI then return nil end
+            local row = plan[nm]
+            if not row then
+                local ew = nil
+                pcall(function() ew = XGenAIModule.GetMyWUID(e) end)
+                if not ew then return nil end
+                row = { ew = ew }
+                plan[nm] = row
+            end
+            row.freeAt, row.maxS, row.at = freeAt, maxS or P.holdMaxS, now
+            row.maxText = string.format("%dms", math.floor(row.maxS * 1000 + 0.5))
+            return row
+        end
+        local ents = {}
+        pcall(function() ents = System.GetEntitiesInSphere(fp, P.scanM) or {} end)
+        W.scanOf = W.scanOf or {}
+        W.scanOf[id] = { ents = ents, at = now }
+        local heardBy = 0
+        local live = {}
+        -- the camp rule's inputs: is he on private ground of the host's world (asked once a beat, when a camp NPC is near), is he armed
+        local ground = nil
+        local function onPrivate()
+            if ground == nil then ground = KCD2MP_W157AreaAt(fp) == "private" end
+            return ground
+        end
+        local armed = false
+        pcall(function() armed = fig.human ~= nil and fig.human:IsWeaponDrawn() == true end)
+        W.caught = W.caught or {}
+        local camps = 0
+        local namedN = 0   -- B.3: how many enemies are named for him now
+        local figFights, cands = 0, {}   -- ... how many are in a fight, and who fights nobody yet (the camp's call)
+        for _, at in pairs(set) do
+            if now - at <= P.keepS then namedN = namedN + 1 end
+        end
+        for _, e in ipairs(ents) do
+            if e ~= fig and e ~= player and e.soul and (e.class == "NPC" or e.class == "NPC_Female" or KCD2MP_W136IsAnimalClass(e.class))
+               and not mp_is_mod_entity(e) then
+                local nm = nil
+                pcall(function() nm = e:GetName() end)
+                local dead = false
+                pcall(function() dead = e.actor and e.actor:IsDead() == true end)
+                local hostile, guarded = false, nil
+                if nm and not dead then hostile, guarded = KCD2MP_W223Hostile(e, figW) end
+                if hostile or guarded then W.sawEnemy = true end
+                if guarded == "friend" and figAI then
+                    -- E: a friend of the host's: its own perception of the figure is held off for good (it must never turn on him)
+                    if planRow(e, nm, nil, P.friendHoldS) then
+                        W.stats.guarded = (W.stats.guarded or 0) + 1
+                        W.guardTold = W.guardTold or {}
+                        if not W.guardTold[nm] then
+                            W.guardTold[nm] = true
+                            mp_log(string.format("WO223-GUARD figure=%s npc=%s reads enemy to the figure by its faction but is a friend of the host's own player: left out, and held off", fn, nm))
+                        end
+                    end
+                end
+                if hostile then
+                    local np = W139.pos(e)
+                    local d = np and math.sqrt((fp.x - np.x) ^ 2 + (fp.y - np.y) ^ 2 + (fp.z - np.z) ^ 2) or 999
+                    local asleep = KCD2MP_W195IsAsleep(e, nm)
+                    local vir, fov = KCD2MP_W195NpcSight(e)
+                    local fighting = false
+                    pcall(function() fighting = e.soul:IsInCombatMode() == true end)
+                    -- sight: the engine's radius for a player of his visibility and skill, the NPC's own field of view, a clear line
+                    local R = 0
+                    if not asleep then
+                        local v0 = vir or KCD2MP.w195.P.baseM
+                        if ctx.vis > -99 then R = KCD2MP_W223ViewR(v0, ctx.vis, sk, E)
+                        else R = math.max(E.minR, v0 * KCD2MP_W195SightFactor(ctx, env)) end   -- his own visibility is not known: WO-195's terms
+                    end
+                    local inView, angOk = false, false
+                    local angDeg, clearNow = nil, nil
+                    if R > 0 then
+                        local ang = KCD2MP_W139AngleTo(e, fp)
+                        angDeg = ang
+                        angOk = ang == nil or ang <= ((fov or KCD2MP.w195.P.fovDeg) / 2) + KCD2MP.w195.P.fovPadDeg
+                        -- the line itself is the engine's to judge once the pair is named (its own rays, to his body): the mod's one ray
+                        -- from eye height called it blocked where the engine saw the host's own player
+                        if angOk and d <= R + 8 then
+                            local clear = KCD2MP_W223Clear(e, fig, fp, ctx.crouch)
+                            clearNow = clear
+                            if d <= R then inView = clear end
+                            if not clear then angOk = false end   -- no look-ahead through a wall
+                        end
+                    end
+                    -- how fast he closes on it (this beat against the last)
+                    local closing = 0
+                    local pd = dprev[nm]
+                    if pd and stepS > 0.1 and stepS < 2.5 then closing = math.max(0, math.min(P.maxClosing, (pd - d) / stepS)) end
+                    dnow[nm] = d
+                    local was = meter[nm] or 0
+                    local vis = (P.visTerm and ctx.vis > -99) and ctx.vis or 0
+                    local m = KCD2MP_W223Meter(was, dt, inView, d, R, con, sk, E, vis)
+                    meter[nm] = m; live[nm] = true
+                    if P.gateLog and (d <= R + 6 or d <= 8 or m > 0) then
+                        mp_log(string.format("WO223-FIG npc=%s d=%.1f R=%.1f vir=%.1f ang=%.0f fov=%.0f ang_ok=%d clear=%d in_view=%d m=%.2f vis=%.2f con=%.2f skill=%d crouch=%d asleep=%d camp=%d priv=%d armed=%d closing=%.1f noise=%.1f named=%d",
+                            nm, d, R, vir or -1, angDeg or -1, fov or -1, angOk and 1 or 0, clearNow == nil and -1 or (clearNow and 1 or 0), inView and 1 or 0, m,
+                            ctx.vis, con, ctx.skill, ctx.crouch and 1 or 0, asleep and 1 or 0, guarded == "camp" and 1 or 0,
+                            guarded == "camp" and (onPrivate() and 1 or 0) or -1, armed and 1 or 0, closing, noiseM or -1, set[nm] and 1 or 0))
+                    end
+                    -- hearing: his steps within WO-195B's noise reach; this near he is noticed anyway
+                    local heard = (noiseM or 0) > 0 and d <= noiseM
+                    local close = (not asleep) and d <= P.closeM
+                    local v = nil
+                    -- the seconds until it would recognise a player in his place (nil: not within the look-ahead), and from that the
+                    -- moment its own eyes should be free of the hold
+                    local fillIn = KCD2MP_W223FillIn(P.lookS, m, d, closing, R, angOk, con, sk, E, vis)
+                    local seen = fillIn ~= nil and fillIn <= P.nameLeadS
+                    local freeAt = fillIn and (now + fillIn - P.freeLagS) or nil
+                    local holdMax = nil
+                    if fighting then v = "fighting"
+                    elseif guarded == "camp" then
+                        -- a camp's NPC: no fight on sight. On its private ground, once it would recognise or hear a player, the camp
+                        -- has caught him: an armed joiner who stands is fought at once, anyone else when its patience is spent.
+                        camps = camps + 1
+                        local c = W.caught[fn]
+                        local threat = armed and not ctx.crouch
+                        -- (an armed joiner who stands on its ground is fought as an enemy on sight: its eyes are planned the same way
+                        -- from the start; anyone else is held on until the camp's patience says otherwise)
+                        if not (threat and onPrivate()) then freeAt = nil end
+                        local has = heard or close or (fillIn ~= nil and fillIn <= (threat and P.nameLeadS or P.campCatchLeadS))
+                        if onPrivate() and has then
+                            if not c then
+                                c = { at = now, by = nm, d0 = {} }
+                                W.caught[fn] = c
+                                W.stats.caught = (W.stats.caught or 0) + 1
+                                if KCD2MP_W223On("w223_notice_log") then
+                                    mp_log(string.format("WO223-CAMP figure=%s caught on private ground by %s at %.1f m (%s; armed %d, crouch %d): %s",
+                                        fn, nm, d, seen and "seen" or (heard and "heard" or "close"), armed and 1 or 0, ctx.crouch and 1 or 0,
+                                        (armed and not ctx.crouch) and "armed and standing, it fights him at once"
+                                        or string.format("it fights him when the camp's patience is spent (%.0f s), or when he comes at it", armed and P.campPatienceArmedS or P.campPatienceS)))
+                                end
+                            end
+                            c.d0[nm] = c.d0[nm] or d   -- how far he was when this one first had him
+                            local d0 = c.d0[nm]
+                            local pressed = (d0 > P.campNearFromM and d <= P.campNearM) or (d0 > P.campAdvanceM and d <= d0 - P.campAdvanceM)
+                            local endAt = c.at + (armed and P.campPatienceArmedS or P.campPatienceS)   -- when its patience is spent
+                            if threat then
+                                v = "caught armed on its ground"
+                                freeAt = (heard or close) and now or (now + (fillIn or 0) - P.freeLagS)
+                                c.fight = true   -- the camp's patience is one: once one of it fights him, all that have him do
+                            elseif pressed or c.fight then
+                                v = pressed and "came at it on its ground" or "stayed on its ground"
+                                freeAt = now
+                                c.fight = true
+                            else
+                                -- its patience runs: its eyes stay held until that is spent (named a little before, as an enemy is)
+                                freeAt = endAt - P.freeLagS
+                                if endAt - now <= P.nameLeadS then v = "stayed on its ground" end
+                                if now >= endAt then c.fight = true end
+                                if d <= P.campNearHoldM then holdMax = P.campNearHoldS end
+                            end
+                        end
+                        if not v and set[nm] and m > 0 then v = "kept" end
+                    elseif seen then v = "seen"
+                    elseif heard then v = asleep and "woken" or "heard"
+                    elseif close then v = "close"
+                    elseif set[nm] and m > 0 then v = "kept" end   -- it has seen him and has not yet lost him
+                    -- B.3: one enemy has him and the host beside him has none: this one is left to the host for a moment
+                    -- (judged as soon as its eyes are planned to be freed, not only when it is named: the hold then is already the long one)
+                    if (v or freeAt) and not set[nm] and not fighting and v ~= "heard" and v ~= "woken" and v ~= "close"
+                       and KCD2MP_W223SplitHold(fn, nm, np, now, namedN) then
+                        v, freeAt, holdMax = nil, nil, nil
+                    end
+                    -- (an enemy called on the host a moment ago is the host's: not named for the figure, its eyes held off him)
+                    local called = KCD2MP_W223Called(fn, nm, now)
+                    if called then v, freeAt, holdMax = nil, nil, nil
+                    elseif fighting then figFights = figFights + 1
+                    elseif not v and not set[nm] and not asleep and (e.class == "NPC" or e.class == "NPC_Female") then
+                        cands[#cands + 1] = { e = e, nm = nm, np = np, camp = guarded == "camp" }
+                    end
+                    -- the plan of its hold: none for one that sleeps (it sees nothing) or fights; free at once for one that heard him
+                    -- or has him this close; as planned when it was named, for one kept
+                    if asleep or (fighting and not called) then plan[nm] = nil
+                    else
+                        if v == "heard" or v == "woken" or v == "close" then freeAt = now
+                        elseif v == "kept" then freeAt = (plan[nm] and plan[nm].freeAt) or now end
+                        if not holdMax and freeAt and freeAt - now <= P.lookS then holdMax = P.holdNearS end
+                        planRow(e, nm, freeAt, holdMax)
+                    end
+                    if v then
+                        if not set[nm] then
+                            namedN = namedN + 1
+                            W.stats.gateIn = W.stats.gateIn + 1
+                            if KCD2MP_W223On("w223_notice_log") then
+                                mp_log(string.format("WO223-GATE figure=%s npc=%s named: %s at %.1f m (sight %.1f m, noise %.1f m, vib %.2f, con %.2f, skill %d, crouch %d%s)",
+                                    fn, nm, v, d, R, noiseM or -1, ctx.vis, con, ctx.skill, ctx.crouch and 1 or 0, own and "" or ", his own values not known: the figure's"))
+                            end
+                        end
+                        set[nm] = now
+                        -- (a camp NPC that fights him now and caught him by ear is given his steps to hear too: a hold stops an NPC's
+                        -- eyes, not its ears -- a sleeper named by ear answered the sound under a running hold)
+                        if v == "heard" or v == "woken" or v == "close" or (guarded == "camp" and v ~= "fighting" and (heard or close)) then heardBy = heardBy + 1 end
+                    end
+                end
+            end
+        end
+        -- the plan keeps only who this beat looked at (out of reach, dead, gone: nothing is held for it any more), and its first
+        -- holds are asked for now
+        for nm, row in pairs(plan) do
+            if row.at ~= now then plan[nm] = nil end
+        end
+        KCD2MP_W223SplitCall(fn, now, cands, figFights)
+        KCD2MP_W223HoldTick(now)
+        for nm in pairs(meter) do
+            if not live[nm] then meter[nm] = nil end   -- out of reach, dead or gone
+        end
+        -- the camp's count of him: kept while he is on its ground, started again after campForgetS off it (or with no camp NPC near)
+        local c = W.caught[fn]
+        if c then
+            if camps > 0 and onPrivate() then c.offAt = nil
+            else
+                c.offAt = c.offAt or now
+                if now - c.offAt >= P.campForgetS then W.caught[fn] = nil end
+            end
+        end
+        W.dprev[fn] = dnow
+        local names = {}
+        for nm, at in pairs(set) do
+            if now - at > P.keepS then
+                set[nm] = nil
+                W.stats.gateOut = W.stats.gateOut + 1
+            else names[#names + 1] = nm end
+        end
+        table.sort(names)
+        local text = fn .. "|" .. table.concat(names, ",")
+        if #names > 0 or W.lastSent[fn] ~= text then
+            KCD2MP_EmitEvent("w223_attend", text)
+            W.stats.sends = W.stats.sends + 1
+        end
+        W.lastSent[fn] = text
+        -- his steps, as loud as his own game says, where a hostile NPC is in earshot (the engine's own movement sound, from his figure)
+        if heardBy > 0 and (now - (W.soundAt[fn] or -1e9)) >= P.soundEveryS and XGenAIModule and XGenAIModule.ProduceSoundWUID then
+            W.soundAt[fn] = now
+            pcall(function() XGenAIModule.ProduceSoundWUID(3, figW, math.max(ctx.noi, P.soundMin)) end)
+            W.stats.sounds = W.stats.sounds + 1
+        end
+        return #names
+    end
+
+    -- F (the host): who each enemy noticed first. An enemy is alert when the engine says so: its view radius raised (its alerted
+    -- value, 28.1 against 18.7 .. 21.4), combat mode, or combat danger. At that moment the player it most likely noticed is the one in
+    -- its field of view and nearest (nobody in view: the nearest); the line says how far he was, how fast he moved, whether he crouched,
+    -- and where the other player was. One line per enemy per alert (an enemy calm for alertAgainS can be counted again).
+    --   WO223-NOTICE npc=<n> noticed=<host|joiner:<id>> at=<m> pace=<m/s> crouch=<0|1> in_view=<0|1> other=<who> other_at=<m>
+    function KCD2MP_W223Alert(e)
+        local a = false
+        pcall(function() a = (tonumber(e.soul:GetDerivedStat("vir")) or 0) >= 25.0 end)
+        if not a then pcall(function() a = e.soul:IsInCombatMode() == true end) end
+        if not a then pcall(function() a = e.soul:IsInCombatDanger() == true end) end
+        return a
+    end
+    function KCD2MP_W223NoticeTick(now, pp, figs)
+        local W = W223
+        if not (KCD2MP_W223On("w223_notice_log") and #figs > 0) then return 0 end
+        W.alert = W.alert or {}
+        -- the host's own pace from his own places (this tick against the last)
+        local hv = 0
+        if W.hostAt and now > W.hostAt and now - W.hostAt < 2.0 then hv = math.sqrt((pp.x - W.hostX) ^ 2 + (pp.y - W.hostY) ^ 2) / (now - W.hostAt) end
+        W.hostAt, W.hostX, W.hostY = now, pp.x, pp.y
+        local hcrouch = KCD2MP.playerSneaking == true
+        if not hcrouch then local f = KCD2MP_W195Stat("fsm"); if f and f > 0 and f < 0.25 then hcrouch = true end end
+        local cands = { { who = "host", p = pp, v = hv, crouch = hcrouch } }
+        for _, f in ipairs(figs) do
+            local st = f.g and f.g.istate
+            local own = W.stealth[f.id]
+            local oc = own and (now - own.at) < W.P.stealthFreshS and KCD2MP_W195ParseStealth(own.text) or nil
+            local crouch = st ~= nil and st.stance == "c"
+            if oc and oc.known then crouch = oc.crouch end   -- his own game's word first
+            local sc = W.scanOf and W.scanOf[f.id]
+            local shared = sc and sc.at == now and sc.ents or nil
+            cands[#cands + 1] = { who = "joiner:" .. f.id, p = f.fp, v = (st and st.smoothedSpeed) or 0, crouch = crouch, ents = shared }
+            -- (the host's own player beside this figure: the same NPCs are in reach of both)
+            if shared and not cands[1].ents and math.sqrt((f.fp.x - pp.x) ^ 2 + (f.fp.y - pp.y) ^ 2) <= (W.P.noticeShareM or 0) then cands[1].ents = shared end
+        end
+        local seen, n = {}, 0
+        for _, c in ipairs(cands) do
+            local ents = c.ents
+            if not ents then
+                ents = {}
+                pcall(function() ents = System.GetEntitiesInSphere(c.p, W.P.scanM) or {} end)
+            end
+            for _, e in ipairs(ents) do
+                local nm = nil
+                if e ~= player and e.soul and (e.class == "NPC" or e.class == "NPC_Female" or KCD2MP_W136IsAnimalClass(e.class)) and not mp_is_mod_entity(e) then
+                    pcall(function() nm = e:GetName() end)
+                end
+                if nm and not seen[nm] and not string.find(nm, "^kcd2mp_") then
+                    seen[nm] = true
+                    if KCD2MP_W223Hostile(e, figs[1].figW) then
+                        W.sawEnemy = true
+                        local al = KCD2MP_W223Alert(e)
+                        local rec = W.alert[nm]
+                        if al and not (rec and rec.on) then
+                            local np = W139.pos(e)
+                            local _, fov = KCD2MP_W195NpcSight(e)
+                            local half = ((fov or W223.P.fovDeg or 95) / 2) + 5
+                            local best, bestView, other = nil, false, nil
+                            for _, k in ipairs(cands) do
+                                k.d = np and math.sqrt((k.p.x - np.x) ^ 2 + (k.p.y - np.y) ^ 2) or 999
+                                local ang = KCD2MP_W139AngleTo(e, k.p)
+                                k.view = ang ~= nil and ang <= half and k.d <= 40.0   -- in its field of view and within any NPC's reach
+                            end
+                            for _, k in ipairs(cands) do
+                                if best == nil or (k.view and not bestView) or (k.view == bestView and k.d < best.d) then best, bestView = k, k.view end
+                            end
+                            for _, k in ipairs(cands) do
+                                if k ~= best and (other == nil or k.d < other.d) then other = k end
+                            end
+                            n = n + 1
+                            W.stats.notices = (W.stats.notices or 0) + 1
+                            mp_log(string.format("WO223-NOTICE npc=%s noticed=%s at=%.1f pace=%.1f crouch=%d in_view=%d other=%s other_at=%.1f",
+                                nm, best.who, best.d, best.v, best.crouch and 1 or 0, bestView and 1 or 0, other and other.who or "-", other and other.d or -1))
+                            W.alert[nm] = { on = true, at = now }
+                        elseif al and rec then rec.at = now
+                        elseif (not al) and rec and rec.on and (now - rec.at) > 30.0 then W.alert[nm] = nil end
+                    end
+                end
+            end
+        end
+        return n
+    end
+
+    -- The engine's own radius back, nobody named (the switch off, this game no host, the session over).
+    function KCD2MP_W223Reset(why)
+        local W = W223
+        local was = W.lodNow
+        if W.lodNow and W.lodBaseM and W.lodNow ~= W.lodBaseM then KCD2MP_W223Lod(0) end
+        local n = 0
+        for fn, last in pairs(W.lastSent) do
+            if last ~= fn .. "|" then KCD2MP_EmitEvent("w223_attend", fn .. "|"); W.lastSent[fn] = fn .. "|"; n = n + 1 end
+        end
+        W.att = {}
+        W.meter = {}
+        W.quietBeats = 0
+        W.figAt = {}
+        W.dprev = {}
+        W.caught = {}
+        W.split = {}; W.call = {}
+        W.eyes = nil
+        W.plan = {}
+        W.planFig = {}
+        if (was and W.lodBaseM and was ~= W.lodBaseM) or n > 0 then
+            mp_log(string.format("WO223-RESET %s: the engine's own detail radius (%s m), %d figure(s) no longer named", tostring(why), tostring(W.lodBaseM), n))
+        end
+        return true
+    end
+
+    -- The agent (host), twice a second: every figure looked at, the radius kept.
+    function KCD2MP_W223Tick()
+        local W = W223
+        W.stats.ticks = W.stats.ticks + 1
+        W.tickAt = os.clock()
+        if not (KCD2MP_W223On("w223_perceive") and KCD2MP_W223Host() and player) then
+            KCD2MP_W223Reset("w223_perceive off or not the host")
+            return false
+        end
+        local now = os.clock()
+        local pp = W139.pos(player)
+        if not pp then return false end
+        if W.P.hostModel then pcall(KCD2MP_W223HostModel, now) end
+        local far, n = 0, 0
+        local figs = {}
+        -- (the scans' idle rate: see P.quietAfter)
+        local quiet = W.quietBeats or 0
+        local scan = quiet < (W.P.quietAfter or 0) or (W.P.quietEvery or 1) <= 1 or (W.stats.ticks % W.P.quietEvery) == 0
+        if scan then W.sawEnemy = false else W.stats.idleBeats = (W.stats.idleBeats or 0) + 1 end
+        for id, g in pairs(KCD2MP.ghosts or {}) do
+            local fig = g.entity
+            local fp = fig and W139.pos(fig)
+            local fn = nil
+            if fp then pcall(function() fn = fig:GetName() end) end
+            if fp and fn then
+                n = n + 1
+                local dh = math.sqrt((fp.x - pp.x) ^ 2 + (fp.y - pp.y) ^ 2)
+                if dh > far then far = dh end
+                if scan then pcall(KCD2MP_W223Figure, tostring(id), fig, fn, fp, now) end
+                local figW = nil
+                pcall(function() figW = fig.this.id end)
+                if figW then figs[#figs + 1] = { id = tostring(id), g = g, fp = fp, figW = figW } end
+            end
+        end
+        W.stats.figures = n
+        KCD2MP_W223Lod(far)
+        if scan then
+            pcall(KCD2MP_W223NoticeTick, now, pp, figs)
+            if W.sawEnemy or n == 0 then W.quietBeats = 0 else W.quietBeats = quiet + 1 end
+        end
+        return true
+    end
+
+    System.AddCCommand("mp_w223_status", "KCD2MP_W223Status()", "WO-223: every WO-223 switch and the DLL's numbers")
+    for k, label in pairs(W223.NAMES) do
+        local fname = "KCD2MP_W223Set_" .. k
+        _G[fname] = function(arg) return KCD2MP_W223Set(k, arg) end
+        System.AddCCommand(label, fname .. "(%line)", "WO-223 " .. (W223.HELP[k] or k) .. " (default on): " .. label .. " on|off")
+    end
+end
+
+-- ===== WO-224: grabs and combos in step (docs/WO-224-findings.md) =====
+-- Every switch ships on. The agent tells this file the states (KCD2MP_W224Cfg, with the bench's twins applied); a console switch here goes
+-- to the agent, which tells the DLL and this file back. mp_w224_status lists them and the DLL's numbers (the clinch starts, the engine's
+-- clinch test per kind of pair and why the local player's failed).
+--   A  mp_w224_clinch      a grab between a player and an enemy plays on both bodies on both screens: the engine's own clinch between
+--                          the joiner and the copy of the enemy that grabbed him (or that he grabbed), and between a partner's figure
+--                          and the body he grabbed; it ends on both screens when it ends on either.
+--   B  mp_w224_chains      an enemy's chain of swings plays on its copy as a chain.
+--   D  mp_w224_death       before the mod stops, lowers or gives back an action it queued itself, it asks whether the block is still
+--                          that action (a death may have freed it); one that is not is left alone and logged (W224-STALE).
+--   A.0 mp_w224_clinch_log the clinch instrument (read-only).
+--   C  mp_w224_official    the build's signature is checked (the agent, offline) and the mod menu says "Official build <version>" or
+--                          "Unofficial build -- not made by Kingdom Come: Together". Off = not checked = unofficial; never hidden.
+-- Log tags: W224-CFG, W224-TOGGLE, W224-STATUS; the DLL's W224-SSG (a clinch start), W224-CLINCH (the mod's own start and end).
+do
+    W224 = W224 or {}
+    W224.on = W224.on or {}
+    W224.NAMES = {
+        w224_clinch = "mp_w224_clinch", w224_chains = "mp_w224_chains", w224_death = "mp_w224_death", w224_clinch_log = "mp_w224_clinch_log",
+        w224_official = "mp_w224_official",
+    }
+    W224.HELP = {
+        w224_clinch = "A: (both) a grab plays on both bodies on both screens and ends on both when it ends on either",
+        w224_chains = "B: (both) an enemy's chain of swings plays on its copy as a chain, so the joiner's own game judges every blow",
+        w224_death = "D: (both) an action the mod queued is stopped or given back only while its block is still that action (after a death it may not be); else left alone and logged",
+        w224_clinch_log = "A.0: (both) every clinch start and the engine's clinch test, counted in the log (read-only)",
+        w224_official = "C: (both) the build's signature is checked and the mod menu says Official or Unofficial build; off = not checked = Unofficial",
+    }
+    -- C: is this build the project's own? The agent checks the signature beside its binaries, offline (OfficialBuild.cs), and says the
+    -- result here. Until it has, the menu says so; whenever the check is off or fails the build reads unofficial. The line is never
+    -- hidden, and no code here may make a build without the maintainer's signature read "Official" (AGENTS.md, rule 6).
+    W224.UNOFFICIAL = "Unofficial build -- Impatient Fork (not made by Kingdom Come: Together)"
+    W224.officialText = W224.officialText or "Build not checked yet (the agent says which when it is connected)"
+    function KCD2MP_W224Official(ok, version, why)
+        local v = tostring(version or "")
+        local text = ((ok == 1 or ok == true) and string.match(v, "^[%w%.%-]+$")) and ("Official build " .. v) or W224.UNOFFICIAL
+        if text ~= W224.officialText then mp_log("W224-OFFICIAL " .. text .. " (" .. tostring(why or "?") .. ")") end
+        W224.officialText = text
+        return true
+    end
+    function KCD2MP_W224OfficialText() return W224.officialText or W224.UNOFFICIAL end
+    function KCD2MP_W224On(name)
+        local v = W224.on[tostring(name)]
+        if v == nil then return true end
+        return v
+    end
+    function KCD2MP_W224Cfg(list)
+        local n = 0
+        for kv in string.gmatch(tostring(list or ""), "[^,]+") do
+            local k, v = string.match(kv, "^%s*([%w_]+)=(%a+)%s*$")
+            if k and W224.NAMES[k] then W224.on[k] = (v == "on"); n = n + 1 end
+        end
+        if n > 0 and not W224.told then
+            W224.told = true
+            local parts = {}
+            for k in pairs(W224.NAMES) do parts[#parts + 1] = k .. "=" .. (KCD2MP_W224On(k) and "on" or "off") end
+            table.sort(parts)
+            mp_log("W224-CFG " .. table.concat(parts, " "))
+        end
+        return true
+    end
+    function KCD2MP_W224Set(name, arg)
+        local label = W224.NAMES[tostring(name)]
+        if not label then mp_log("W224-TOGGLE unknown switch '" .. tostring(name) .. "'"); return false end
+        local v = KCD2MP_Wo122ParseBool(arg)
+        if v == "bad" then mp_log(label .. ": expected on|off, got '" .. tostring(arg) .. "'"); return false end
+        if v == nil then mp_log("W224-TOGGLE " .. label .. " is " .. (KCD2MP_W224On(name) and "on" or "off")); return true end
+        W224.on[tostring(name)] = v
+        mp_log("W224-TOGGLE " .. label .. " " .. (v and "on" or "off") .. " -- sent to the agent")
+        KCD2MP_EmitEvent("w224_cfg", tostring(name) .. "=" .. (v and "on" or "off"))
+        return true
+    end
+    function KCD2MP_W224Status()
+        local parts = {}
+        for k, label in pairs(W224.NAMES) do parts[#parts + 1] = label .. "=" .. (KCD2MP_W224On(k) and "on" or "off") end
+        table.sort(parts)
+        mp_log("W224-STATUS " .. table.concat(parts, " ") .. " | " .. KCD2MP_W224OfficialText() .. " (the DLL's numbers follow in the agent's log: MP-W224-NATIVE, MP-W224-STATS)")
+        KCD2MP_EmitEvent("w224_status", "")
+        return true
+    end
+    System.AddCCommand("mp_w224_status", "KCD2MP_W224Status()", "WO-224: every WO-224 switch and the DLL's numbers")
+    for k, label in pairs(W224.NAMES) do
+        local fname = "KCD2MP_W224Set_" .. k
+        _G[fname] = function(arg) return KCD2MP_W224Set(k, arg) end
+        System.AddCCommand(label, fname .. "(%line)", "WO-224 " .. (W224.HELP[k] or k) .. " (default on): " .. label .. " on|off")
+    end
+end
+
+-- ===== WO-225: a contributor's fixes, copies that sit and sleep, the local duel (docs/WO-225-findings.md) =====
+-- Every switch ships on (the duel and the carry-out once their phase has built them). The agent tells this file the states
+-- (KCD2MP_W225Cfg, with the bench's twins applied); a console switch here goes to the agent, which tells the DLL and this file back.
+-- mp_w225_status lists them and the DLL's numbers. The items come from pull request #11 (its numbering: "PR11 <n>" in the code).
+-- Log tags: W225-CFG, W225-TOGGLE, W225-STATUS; the DLL's W225-CFG and the items' own PR11-<n> lines.
+do
+    W225 = W225 or {}
+    W225.on = W225.on or {}
+    W225.HELP = {
+        w225_fidget = "PR11 10a: (joiner) a copy's work fidget counts as its work, not a missing posture",
+        w225_reinstall = "PR11 10b: (joiner) a reseat installs the host's state again when ours is off the body",
+        w225_tpose = "PR11 11: (joiner) a copy whose skeleton plays nothing (the T-pose) is repaired",
+        w225_learn_empty = "PR11 12: (joiner) a clip of ours seen playing nothing on a copy is never installed again",
+        w225_trans_cut = "PR11 13: (joiner) a walk transition held too long on a moving copy is cut",
+        w225_combat_feet = "PR11 16: (joiner) a fighting copy's feet move at its real speed (no moonwalk)",
+        w225_walk_feet = "PR11 17: (joiner) a walking copy's feet move at its real speed (no moonwalk)",
+        w225_swing_guard = "PR11 23: (host) an NPC a partner swings at raises its guard",
+        w225_block_pct = "PR11 19: (host) an NPC fighting a partner may block his blow",
+        w225_block_anim = "PR11 21: (host) that block plays the NPC's own block animation",
+        w225_seat_keep = "PR11 22: (joiner) a copy seated by its own engine keeps its seat loop",
+        w225_space = "PR11 26: (joiner) a copy is never written into the local player",
+        w225_hold_drift = "PR11 28: (joiner) a copy's swing hold ends when its host NPC has moved on",
+        w225_block_first = "PR11 27: (joiner) the host NPC's block goes on its copy over the copy's own attack",
+        w225_torso = "PR11 29: (joiner) a stuck arms overlay is stopped",
+        w225_seat_engine = "PR11 40: (joiner) a seat or bed loop goes as ours only on a copy its own engine seated (no T-pose)",
+        w225_trans_bind = "PR11 43: (joiner) a walk transition of ours that plays nothing is cut at once",
+        w225_base_prio = "PR11 45: (joiner) an empty copy's base animation goes in at the engine's own priority",
+        w225_late_stop = "PR11: (joiner) an animation of ours let go unfinished is followed until it ends",
+        w225_slide = "PR11: (joiner) a copy sliding with a gesture on its body is put back in step",
+        w225_queue_cap = "PR11: (joiner) the owner's queue cap counts only its own animations",
+        w225_anim_phase = "PR11: (joiner) a copy's animations wait its own position lag (in step with its walk)",
+        w225_victim_ca = "PR11: (host) a partner's blow on an NPC not yet in a fight lands the game's own way",
+        w225_duel = "Phase 3: local duels -- a joiner's fight with an ordinary enemy runs on the joiner's game (the host's world setting)",
+        w225_carry_out = "Phase 2: (joiner) a copy sits or lies down where its host NPC does, carrying out only that order",
+        w225_keep_seat = "PR11 41: (joiner) a copy seated or lying when it appears keeps its seat",
+        w225_no_clip_bind = "PR11 41b: (joiner) no clip of the mod is started on a copy while its native bind is asked",
+        w225_park = "PR11 11: (joiner) a copy's animation layer is stopped only under a clip of the mod",
+        w225_patience = "PR11: (both) the native writer's heartbeat and bind wait out a slow pipe (10 s / 8 s)",
+        w225_far_npcs = "PR11 24: (host) NPCs far from the host's camera keep moving while a partner plays",
+        w225_pos_lane = "PR11 8: (both) this player's position read goes first in the pipe",
+        w225_copy_lane = "PR11: (both) the copies' own control calls go first in the pipe",
+        w225_death_wait = "PR11 9: (joiner) a death's calls go first, and a second death route waits for the first one's guard lift",
+        w225_quest_combat = "PR11 38: (host) an NPC whose fight the host stops watching is told to the joiner as out of combat",
+    }
+    W225.OFF_BY_DEFAULT = { w225_duel = true }
+    -- the mod file's own switches: what each one sets here
+    W225.APPLY = {
+        w225_keep_seat = function(v) KCD2MP.pr11KeepSeat = v end,
+        w225_no_clip_bind = function(v) KCD2MP.pr11NoClipBeforeBind = v end,
+        w225_park = function(v) KCD2MP.pr11ParkStopAlways = not v end,
+        w225_patience = function(v) KCD2MP.npcNativePatience = v; if KCD2MP_ApplyNativePatience then KCD2MP_ApplyNativePatience() end end,
+        w225_far_npcs = function(v) if KCD2MP_Pr11FarNpcs then KCD2MP_Pr11FarNpcs(v and "on" or "off") end end,
+    }
+    function KCD2MP_W225On(name)
+        local v = W225.on[tostring(name)]
+        if v == nil then return not W225.OFF_BY_DEFAULT[tostring(name)] end
+        return v
+    end
+    local function apply(k, v)
+        W225.on[k] = v
+        local f = W225.APPLY[k]
+        if f then pcall(f, v) end
+    end
+    function KCD2MP_W225Cfg(list)
+        local n = 0
+        for kv in string.gmatch(tostring(list or ""), "[^,]+") do
+            local k, v = string.match(kv, "^%s*([%w_]+)=(%a+)%s*$")
+            if k and W225.HELP[k] then
+                local b = (v == "on")
+                if W225.on[k] ~= b then apply(k, b) end
+                n = n + 1
+            end
+        end
+        if n > 0 and not W225.told then
+            W225.told = true
+            local parts = {}
+            for k in pairs(W225.HELP) do parts[#parts + 1] = k .. "=" .. (KCD2MP_W225On(k) and "on" or "off") end
+            table.sort(parts)
+            mp_log("W225-CFG " .. table.concat(parts, " "))
+        end
+        return true
+    end
+    function KCD2MP_W225Set(name, arg)
+        local k = tostring(name)
+        if not W225.HELP[k] then mp_log("W225-TOGGLE unknown switch '" .. k .. "'"); return false end
+        local v = KCD2MP_Wo122ParseBool(arg)
+        if v == "bad" then mp_log("mp_" .. k .. ": expected on|off, got '" .. tostring(arg) .. "'"); return false end
+        if v == nil then mp_log("W225-TOGGLE mp_" .. k .. " is " .. (KCD2MP_W225On(k) and "on" or "off")); return true end
+        apply(k, v)
+        mp_log("W225-TOGGLE mp_" .. k .. " " .. (v and "on" or "off") .. " -- sent to the agent")
+        KCD2MP_EmitEvent("w225_cfg", k .. "=" .. (v and "on" or "off"))
+        return true
+    end
+    function KCD2MP_W225Status()
+        local parts = {}
+        for k in pairs(W225.HELP) do parts[#parts + 1] = "mp_" .. k .. "=" .. (KCD2MP_W225On(k) and "on" or "off") end
+        table.sort(parts)
+        local d = KCD2MP._npcDetachStats or {}
+        mp_log("W225-STATUS " .. table.concat(parts, " ") .. string.format(" | seated kept at the puppet start=%d clips held before the bind=%d clips held off a seated copy=%d seat clips stopped by the park=%d",
+            d.pr11Seat or 0, KCD2MP.pr11ClipHeld or 0, KCD2MP.w225SeatClipHeld or 0, (KCD2MP.w121 and KCD2MP.w121.seatStops) or 0) .. " (the DLL's numbers follow in the agent's log: MP-W225-NATIVE, MP-W225-STATS)")
+        KCD2MP_EmitEvent("w225_status", "")
+        return true
+    end
+    System.AddCCommand("mp_w225_status", "KCD2MP_W225Status()", "WO-225: every WO-225 switch and the DLL's numbers")
+    for k in pairs(W225.HELP) do
+        local fname = "KCD2MP_W225Set_" .. k
+        _G[fname] = function(arg) return KCD2MP_W225Set(k, arg) end
+        System.AddCCommand("mp_" .. k, fname .. "(%line)", "WO-225 " .. W225.HELP[k] .. " (default " .. (W225.OFF_BY_DEFAULT[k] and "off" or "on") .. "): mp_" .. k .. " on|off")
     end
 end
 
@@ -38540,6 +41071,77 @@ do
         KCD2MP_EmitEvent("w217_corpse", name .. " shown")
         return true
     end
+    -- WO-221 E.1 (corpse_look), the joiner, every 2 s (the agent's tick): the ragdoll call a death makes does nothing for a body outside
+    -- the game's physics range (it died, or was made, while this player was far away) -- it still stands when he gets there. Every dead
+    -- NPC within 40 m of this player whose head is more than 0.9 m above its feet is laid down again by the game's own ragdoll: once
+    -- per 3 s for the first six tries, then once per 15 s (e1c: one body took the sixth). The partner's figures are never touched.
+    -- WO-221 finish (mp_ragdoll_once): every joiner crash of the death test (rm3, rm4, rm6, rm11) came within seconds of a dead copy's
+    -- skeleton change; rm4 and rm11 ~1 s after WO-195's ragdoll of a body 0.65 s dead (the game's own dead action starting). Now one
+    -- ragdoll per body per 4 s (any path), none on a body that already lies (its head under 0.9 m above its feet).
+    W221.ragdolledAt = W221.ragdolledAt or {}
+    W221.ragdollStats = W221.ragdollStats or { refusedRecent = 0, refusedLying = 0, waitedFresh = 0 }
+    local function w221HeadUp(e)
+        local up = nil
+        pcall(function() local h, q = e:GetBonePos("Head"), e:GetWorldPos(); if h then up = h.z - q.z end end)
+        return up
+    end
+    function KCD2MP_W221RagdollDone(name) W221.ragdolledAt[tostring(name)] = os.clock() end
+    function KCD2MP_W221RagdollRefused(e, name, who)
+        if not KCD2MP_W221On("ragdoll_once") then return false end
+        local at = W221.ragdolledAt[tostring(name)]
+        if at and os.clock() - at < 4.0 then
+            W221.ragdollStats.refusedRecent = W221.ragdollStats.refusedRecent + 1
+            mp_log(string.format("WO221-RAGDOLL npc=%s %s refused: ragdolled %.1f s ago (one at a time) [n=%d]", tostring(name), who, os.clock() - at, W221.ragdollStats.refusedRecent))
+            return true
+        end
+        local up = w221HeadUp(e)
+        if up and up <= 0.9 then
+            W221.ragdollStats.refusedLying = W221.ragdollStats.refusedLying + 1
+            mp_log(string.format("WO221-RAGDOLL npc=%s %s refused: it lies already (head %.2f m up) [n=%d]", tostring(name), who, up, W221.ragdollStats.refusedLying))
+            return true
+        end
+        return false
+    end
+    function KCD2MP_W221CorpseLay()
+        if not (player and KCD2MP_W221On and KCD2MP_W221On("corpse_look")) then return false end
+        E.lay = E.lay or {}
+        local p = player:GetWorldPos()
+        local near = nil
+        pcall(function() near = System.GetEntitiesInSphere(p, 40) end)
+        for _, e in ipairs(near or {}) do
+            if (e.class == "NPC" or e.class == "NPC_Female") and e.actor and e.id ~= player.id then
+                local name = e:GetName()
+                local dead = false
+                pcall(function() dead = e.actor:IsDead() == true end)
+                if dead and not string.find(name, "kcd2mp_", 1, true) then
+                    local up, hidden = nil, false
+                    pcall(function() hidden = e:IsHidden() == true end)
+                    pcall(function() local h, q = e:GetBonePos("Head"), e:GetWorldPos(); if h then up = h.z - q.z end end)
+                    local st = E.lay[name] or { n = 0, at = -1e9, deadSince = os.clock() }
+                    E.lay[name] = st
+                    -- mp_ragdoll_once: a body seen dead for under 4 s, or ragdolled under 4 s ago, is the game's (and WO-195's) to lay down
+                    -- WO-224 D (mp_w224_death): nine seconds, not four -- the game's own ragdoll request stands that long before the
+                    -- script's physics ragdoll is thrown at a body near this player (KCD2MP_W195Ragdoll's rule, the agent's last try)
+                    local w224 = KCD2MP_W224On and KCD2MP_W224On("w224_death")
+                    local fresh = (KCD2MP_W221On("ragdoll_once") or w224) and ((os.clock() - (st.deadSince or -1e9)) < (w224 and 9.0 or 4.0)
+                        or (os.clock() - (W221.ragdolledAt[name] or -1e9)) < 4.0)
+                    if fresh and up and up > 0.9 then W221.ragdollStats.waitedFresh = W221.ragdollStats.waitedFresh + 1 end
+                    if up and up > 0.9 and not hidden and not fresh and os.clock() - st.at >= (st.n < 6 and 3 or 15) then
+                        st.n, st.at, st.lies = st.n + 1, os.clock(), nil
+                        local ok, err = pcall(function() e:RagDollize(0) end)
+                        KCD2MP_W221RagdollDone(name)
+                        E.stats.laid = (E.stats.laid or 0) + 1
+                        mp_log(string.format("WO221-CORPSE npc=%s dead and standing (head %.2f m up) near this player -> %s -- laid down again, try %d [n=%d]", name, up,
+                            ok and "ok" or ("FAILED " .. tostring(err)), st.n, E.stats.laid))
+                    elseif up and up <= 0.9 and st.n > 0 and not st.lies then
+                        st.lies = true
+                        mp_log(string.format("WO221-CORPSE npc=%s lies now (head %.2f m up) after %d call(s)", name, up, st.n))
+                    end
+                end
+            end
+        end
+        return true
+    end
 end
 
 -- ===== WO-217 F: carts (carts) =====
@@ -38603,8 +41205,71 @@ do
         return true
     end
     -- the joiner, twice a second per cart within 80 m of this player: where its cart is against the host's, its height, its riders
+    -- WO-221 E.2 (mp_cart_wheels), the joiner: the wheels of a cart's copy turn with the way the copy moves. Called from the 50 ms puppet
+    -- tick; a cart is turned while the host's census named it in the last 3 s (KCD2MP_W217CartMeasure, twice a second).
+    F.wheels = F.wheels or {}
+    local function wheelsOf(top)
+        local ws = {}
+        local function scan(e, depth)
+            local n = 0
+            pcall(function() n = e:GetChildCount() or 0 end)
+            for i = 0, n - 1 do
+                local c = nil
+                pcall(function() c = e:GetChild(i) end)
+                if c then
+                    local cn = ""
+                    pcall(function() cn = c:GetName() end)
+                    if string.sub(cn, 1, 6) == "wheel_" and #ws < 8 then
+                        local r = 0.62
+                        pcall(function()
+                            local mn, mx = c:GetLocalBBox()
+                            if mn and mx and (mx.z - mn.z) > 0.3 and (mx.z - mn.z) < 3 then r = (mx.z - mn.z) / 2 end
+                        end)
+                        ws[#ws + 1] = { e = c, r = r }
+                    elseif depth < 2 then scan(c, depth + 1) end
+                end
+            end
+        end
+        scan(top, 0)
+        return ws
+    end
+    function KCD2MP_W221WheelsTick()
+        if not (KCD2MP_W221On and KCD2MP_W221On("cart_wheels")) then return false end
+        local now = os.clock()
+        for name, w in pairs(F.wheels) do
+            if now - w.seen > 3.0 then F.wheels[name] = nil
+            else
+                local e = nil
+                pcall(function() e = System.GetEntityByName(name) end)
+                if e then
+                    local q, a = e:GetWorldPos(), e:GetWorldAngles()
+                    if w.last and q and a then
+                        -- the way along the cart's own heading (yaw 0 faces +Y), signed: a cart backing turns its wheels back
+                        local ds = (q.x - w.last.x) * -math.sin(a.z) + (q.y - w.last.y) * math.cos(a.z)
+                        if ds > -2 and ds < 2 and (ds > 0.0005 or ds < -0.0005) then
+                            if not w.list then w.list = wheelsOf(e); F.stats.wheelCarts = (F.stats.wheelCarts or 0) + 1
+                                mp_log(string.format("WO221-WHEELS cart=%s wheels=%d radius_m=%.2f -- they turn with the way the cart's copy moves [n=%d]", name, #w.list,
+                                    w.list[1] and w.list[1].r or 0, F.stats.wheelCarts)) end
+                            for _, wh in ipairs(w.list) do
+                                pcall(function()
+                                    local wa = wh.e:GetAngles()
+                                    local x = wa.x - ds / wh.r
+                                    if x > math.pi then x = x - 2 * math.pi elseif x < -math.pi then x = x + 2 * math.pi end
+                                    wh.e:SetAngles({ x = x, y = wa.y, z = wa.z })
+                                end)
+                            end
+                            w.way = (w.way or 0) + math.abs(ds)
+                        end
+                    end
+                    if q then w.last = { x = q.x, y = q.y } end
+                end
+            end
+        end
+        return true
+    end
     function KCD2MP_W217CartMeasure(name, hx, hy, hz, riders)
         if not KCD2MP_W217On("carts") then return false end
+        do local wn = tostring(name); local w = F.wheels[wn] or {}; w.seen = os.clock(); F.wheels[wn] = w end   -- WO-221 E.2: this cart's wheels turn
         local e = nil
         pcall(function() e = System.GetEntityByName(tostring(name)) end)
         if not e or not player then return false end

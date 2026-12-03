@@ -93,6 +93,20 @@ add_library(KCDMP SHARED
     wo217.cpp
     wo217_carts.cpp
     wo218.cpp
+    wo221.cpp
+    wo222.cpp
+    wo223.cpp
+    wo224.cpp
+    wo225.cpp
+    carry_out.cpp
+    blow_ledger.cpp
+    combat_actions.cpp
+    shops.cpp
+    talk_hold.cpp
+    body_order.cpp
+    corpse_look.cpp
+    body_drive.cpp
+    holders.cpp
 )
 
 target_include_directories(KCDMP PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
