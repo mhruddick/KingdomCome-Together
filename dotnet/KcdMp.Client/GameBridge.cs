@@ -6293,6 +6293,7 @@ public partial class GameBridge(ClientConfig config)
                 return;
             case "w189_cfg":         // WO-189: mp_profile_mirror, mp_cutscene_release, mp_positioning_bound
             case "w189_test":        // WO-189: harness-only (KCDMP_TEST_W189=1)
+            case "w189_unstuck_scene":   // Impatient Fork (0.65.6.3): mp_unstuck scene|hard -> C_CutscenePlayer::Interrupt
                 Wo189OnEvent(name, arg);
                 return;
             case "w184_cfg":         // WO-184: mp_save_on_leave, mp_save_recover, mp_partner_saved

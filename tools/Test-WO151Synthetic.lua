@@ -67,7 +67,7 @@ player = { id = 1, this = { id = 777 }, GetName = function(self) return "Dude" e
            GetWorldPos = function(self) return { x = player.px, y = player.py, z = player.pz } end,
            GetWorldAngles = function() return { x = 0, y = 0, z = 0 } end,
            GetLinkedParent = function() return nil end,
-           actor = { GetHealth = function() return 100 end, IsDead = function() return false end },
+           actor = { GetHealth = function() return 100 end, IsDead = function() return false end, StandUp = function() end },
            human = { IsMounted = function() return MOUNTED end, GetHorse = function() return HORSE_WUID end,
                      IsInDialog = function() return false end, IsRiding = function() return nil end },
            inventory = { GetCountOfClass = function() return 0 end } }
@@ -741,6 +741,24 @@ do
     check("k: mp_quest_catchup off -> never gated", KCD2MP_W151HostTalkBlocked(smith, player) == false)
     W.questCatchUp = true; KCD2MP_W151CaughtUp(true)
     check("k: no Lua errors", #ERRS == 0, ERRS[1])
+end
+
+-- (l) Impatient Fork (0.65.6.3): mp_unstuck scene / hard emits w189_unstuck_scene so a wedged joiner fader/cutscene can be cleared.
+do
+    reset(); clearLog(); ERRS = {}; NOW = 6000
+    KCD2MP_W137Session(false, true, true)   -- joiner
+    KCD2MP_W151Unstuck("")
+    check("l: plain soft mp_unstuck does not interrupt scenes", #evts("w189_unstuck_scene") == 0, #evts("w189_unstuck_scene"))
+    KCD2MP_W151Unstuck("scene")
+    local sc = evts("w189_unstuck_scene")
+    check("l: mp_unstuck scene emits w189_unstuck_scene", #sc == 1 and sc[1] == "scene", sc[1])
+    KCD2MP_W151Unstuck("hard")
+    sc = evts("w189_unstuck_scene")
+    check("l: mp_unstuck hard on joiner also interrupts stuck scene", #sc == 2 and sc[2] == "hard", sc[2])
+    KCD2MP_W137Session(true, false, true)   -- host
+    KCD2MP_W151Unstuck("hard")
+    check("l: mp_unstuck hard on host does not emit scene interrupt", #evts("w189_unstuck_scene") == 2, #evts("w189_unstuck_scene"))
+    check("l: no Lua errors", #ERRS == 0, ERRS[1])
 end
 
 -- Summary, in the shared driver's contract (Test-NpcSmoothSynthetic.ps1 reads the global OUT).

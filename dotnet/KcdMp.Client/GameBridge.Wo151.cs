@@ -465,6 +465,10 @@ public partial class GameBridge
                 Console.WriteLine(FormattableString.Invariant($"MP-W151 scene {s.Type} '{s.Name}' not released {since:F0} s after its content -- the guard gives up: copies handed back, the end edge sent"));
                 if (s.Resumed) await ExecLuaAsync("if KCD2MP_W151SceneRelease then KCD2MP_W151SceneRelease(\"gave-up\") end");
                 if (_w151SceneGuard) ApplyLocalCutsceneEdge(false, s.Type, s.Name);
+                // Impatient Fork (0.65.6.3): an AutoFinish=false Fader stuck 90 s after OnCutsceneEnd (e.g. questDice) jams
+                // InteractiveSceneManager and blocks BeforeGameSave (PlayerProfileManager[0x8]) forever unless interrupted.
+                if (W137Joiner && string.Equals(s.Type, "Fader", StringComparison.OrdinalIgnoreCase) && !Wo194AnySharedSceneRunning())
+                    _ = Wo189InterruptStuckSceneAsync(s.Name, "fader not released 90 s after content");
                 continue;
             }
             if (s.Positioned || !_w151SceneGuard || !W137Joiner) continue;

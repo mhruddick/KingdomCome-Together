@@ -76,6 +76,31 @@ public class Wo189Tests
         Assert.StartsWith("WO189-SAVE cancelled the pending save of final snapshot (the ESC menu) after 15.5 s (no file)", l);
     }
 
+    [Fact]
+    public void Stuck_save_on_PlayerProfileManager_interrupts_wedged_scene_only_when_no_shared_cutscene_plays()
+    {
+        var blocked = new Wo189Rules.ReadyRead(true, false, true, 255, false, 0, "PlayerProfileManager[0x8]");
+        var readyOk = new Wo189Rules.ReadyRead(true, true, true, 255, false, 0, "");
+        var aiBlocked = new Wo189Rules.ReadyRead(true, false, true, 255, false, 0, "XGenAI[0x2]");
+        (bool Active, bool InProgress, ulong Cfg) activeCs = (true, true, 0x1234UL);
+        (bool Active, bool InProgress, ulong Cfg) noCs = (false, false, 0UL);
+
+        // Wedged AutoFinish=false fader blocking PlayerProfileManager[0x8] -> interrupt exact active cfg
+        Assert.Equal((true, 0x1234UL), Wo189Rules.DecideStuckSaveSceneInterrupt(blocked, activeCs, sharedScenePlaying: false, stuckRun: 1, openScenes: 2));
+
+        // Never interrupt while a shared host cutscene is actively playing
+        Assert.Equal((false, 0UL), Wo189Rules.DecideStuckSaveSceneInterrupt(blocked, activeCs, sharedScenePlaying: true, stuckRun: 1, openScenes: 2));
+
+        // Never interrupt when readiness is OK or held by a different task (e.g. AI)
+        Assert.Equal((false, 0UL), Wo189Rules.DecideStuckSaveSceneInterrupt(readyOk, activeCs, sharedScenePlaying: false, stuckRun: 1, openScenes: 2));
+        Assert.Equal((false, 0UL), Wo189Rules.DecideStuckSaveSceneInterrupt(aiBlocked, activeCs, sharedScenePlaying: false, stuckRun: 1, openScenes: 2));
+
+        // Queued/waiting scene with no active cfg: wait for 2nd consecutive stall before queue-wide interrupt (cfg=0)
+        Assert.Equal((false, 0UL), Wo189Rules.DecideStuckSaveSceneInterrupt(blocked, noCs, sharedScenePlaying: false, stuckRun: 1, openScenes: 2));
+        Assert.Equal((true, 0UL), Wo189Rules.DecideStuckSaveSceneInterrupt(blocked, noCs, sharedScenePlaying: false, stuckRun: 2, openScenes: 2));
+        Assert.Equal((false, 0UL), Wo189Rules.DecideStuckSaveSceneInterrupt(blocked, noCs, sharedScenePlaying: false, stuckRun: 2, openScenes: 0));
+    }
+
     // ================================================================ A4: removed by WO-192 (the host's autosave replaces it)
 
     [Fact]

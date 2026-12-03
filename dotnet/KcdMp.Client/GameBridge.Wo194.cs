@@ -59,6 +59,14 @@ public partial class GameBridge
     private string W194Role => _isDamageAuthority ? "host" : "joiner";
     private bool W194Partnered => LivePartners().Count > 0;
 
+    private bool Wo194AnySharedSceneRunning()
+    {
+        var own = _w194Own;
+        if (own is { PlayMs: > 0, EndMs: 0 }) return true;
+        long now = Environment.TickCount64;
+        return _w194Remote.Values.Any(r => r.EndedMs == 0 && r.RunsAtMs > 0 && now - r.AtMs < 10 * 60_000);
+    }
+
     // ================================================================ switches (the mod's w194_cfg)
 
     private void Wo194OnEvent(string name, string? arg)

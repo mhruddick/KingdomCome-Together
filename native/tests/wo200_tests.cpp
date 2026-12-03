@@ -126,6 +126,21 @@ int wo200_tests(int* passed) {
            "Kill on an ordinary NPC outside horse-dispose in the joiner's closure: still runs on the host");
     WCHECK(is_horse_dispose_parent("replaceplayerhorse_disposeoldifexists") && is_horse_dispose_parent("ReplacePlayerHorse_1")
            && !is_horse_dispose_parent("killnpc_bandit"), "horse dispose parent libraries");
+    WCHECK(is_joiner_minigame_fader(kRoleJoiner, Kind::SceneStarter, Scene::Unknown, false,
+               "Barbora.trosecko.kocovnickaCest.kocovnickaCest_betContest.n3_kolo__kostky.questDice.dice_cutsceneHolder", on),
+           "mirrored host questDice fader handler is refused on joiner");
+    WCHECK(!is_joiner_minigame_fader(kRoleJoiner, Kind::SceneStarter, Scene::Unknown, true,
+               "Barbora.trosecko.kocovnickaCest.questDice.dice_cutsceneHolder", on),
+           "joiner's own dice conversation closure still runs its fader");
+    WCHECK(!is_joiner_minigame_fader(kRoleJoiner, Kind::SceneStarter, Scene::NoStart, false,
+               "Barbora.trosecko.kocovnickaCest.questDice.dice_cutsceneHolder", on),
+           "busy questDice handler (e.g. FinishCutscene) is never blocked");
+    WCHECK(!is_joiner_minigame_fader(kRoleJoiner, Kind::SceneStarter, Scene::Unknown, false,
+               "Barbora.trosecko.kocovnickaCest.kocovnickaCest_questEnd.cin_s2560t_kocovnickacest__camp_celebration.cutscenehandler1", on),
+           "shared quest cutscenes are not affected by minigame fader gate");
+    WCHECK(!is_joiner_minigame_fader(kRoleHost, Kind::SceneStarter, Scene::Unknown, false,
+               "Barbora.trosecko.kocovnickaCest.questDice.dice_cutsceneHolder", on),
+           "host's own questDice fader still runs normally");
     WCHECK(decide(kRoleHost, Kind::Function, Method::Items, Target::Unknown, true, false, false, true, on) == Verdict::TalkerOnlyHost,
            "MoveMoney_* (a money library's MoveItems): not on the host");
     WCHECK(decide(kRoleHost, Kind::Function, Method::Items, Target::Unknown, true, false, false, false, on) == Verdict::Run,

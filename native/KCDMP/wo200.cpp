@@ -815,6 +815,14 @@ bool gate(void* node, void* /*ctx*/) {
     HandlerRead hr;
     if (k == Kind::SceneStarter) read_handler(node, role == kRoleHost && inClosure && c.hostClosure, &hr);
     Verdict v = decide(role, k, m, t, inClosure, mirror, urge, money, c, hr.scene, horseDispose);
+    // Impatient Fork (0.65.6.3): never enqueue host-mirrored questDice AutoFinish=false faders on the joiner.
+    if (v == Verdict::Run && role == kRoleJoiner && c.joined && c.puppets && k == Kind::SceneStarter && !own_chain(cid) && hr.scene != Scene::NoStart) {
+        char tp[480] = "";
+        ++t_inGate;
+        wo137::path_of(node, tp, sizeof tp);
+        --t_inGate;
+        if (is_joiner_minigame_fader(role, k, hr.scene, own_chain(cid), tp, c)) v = Verdict::JoinerStoryBark;
+    }
     // WO-201 B7: the joiner's own quest logic starts no story bark (his own conversation's chain and interactions stay his; WO-203 I.5: a
     // chain carried across a scene his conversation started is his own too)
     if (v == Verdict::Run && role == kRoleJoiner && c.joined && c.storyBarks && story_starter(k, m)) {

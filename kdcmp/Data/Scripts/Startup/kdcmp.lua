@@ -29521,6 +29521,11 @@ do
             end)
         end
         if fight then KCD2MP_EmitEvent("w154_endfights", "unstuck"); did[#did + 1] = "end-fights" end
+        local scene = tostring(arg or ""):find("scene", 1, true) ~= nil
+        if scene or (hard and KCD2MP.w137 and KCD2MP.w137.joiner) then
+            KCD2MP_EmitEvent("w189_unstuck_scene", scene and "scene" or "hard")
+            did[#did + 1] = "scene-interrupt"
+        end
         if hard then
             KCD2MP_EmitEvent("w151", "takedamage 0 0 0 0 0")   -- the game's own reaction, no damage
             did[#did + 1] = "hit-reaction"
@@ -31099,7 +31104,7 @@ local ok, err = pcall(function()
     System.AddCCommand("mp_scene_guard",         'KCD2MP_W151SetSceneGuard(%line)',       "WO-151: the scene guard -- a scene's end positioning that waits on paused copies resumes them, then a save request, given up at 90 s; a dialogue the game forces on a paused copy resumes it (default on): mp_scene_guard on|off; bare = report")
     System.AddCCommand("mp_door_sync",           'KCD2MP_W151SetDoorSync(%line)',         "WO-151: the host's world owns every door -- its doors' states go to the joiner, the joiner's door use asks the host (default on): mp_door_sync on|off; bare = report")
     System.AddCCommand("mp_chest_sync",          'KCD2MP_W195BSetChestSync(%line)',       "WO-195B: a chest the joiner unlocks (his lockpick or his key) is unlocked in the host's world too -- the game's own Stash:Unlock on the host's chest at that pivot, so a save keeps it; the host only ever unlocks, and only on that claim (default on): mp_chest_sync on|off; bare = report")
-    System.AddCCommand("mp_unstuck",             'KCD2MP_W151Unstuck(%line)',             "WO-151: a way out of any stuck player state through the game's own exits (the picker's Back, the mod's holds let go, the actor's StandUp; a fight you are in ends -- WO-154: the game's StopFight, and a joiner's host ends every fight against his figure; hard = also the game's own hit reaction, no damage): mp_unstuck [hard] [fight]")
+    System.AddCCommand("mp_unstuck",             'KCD2MP_W151Unstuck(%line)',             "WO-151: a way out of any stuck player state through the game's own exits (the picker's Back, the mod's holds let go, the actor's StandUp; fight = end fights; scene = interrupt a stuck joiner fader/cutscene; hard = also hit reaction + scene interrupt): mp_unstuck [hard] [fight] [scene]")
     System.AddCCommand("mp_join_engine_hold",    'KCD2MP_W151SetJoinHold(%line)',         "WO-151 (host): the world is truly held for a whole join -- the engine's own pause from the join save to its end (at most the join's timeout + 60 s) (default on): mp_join_hold on|off; bare = report")
     System.AddCCommand("mp_crime_mode",          'KCD2MP_W151SetCrimeMode(%line)',        "WO-151: joint = a crime by either player counts for both (raised in the host's world too, a fine or punishment by either clears both); individual = each answers for his own (WO-139) (default individual): mp_crime_mode joint|individual; bare = report")
     System.AddCCommand("mp_ride_owner",          'KCD2MP_W151SetRideOwner(%line)',        "WO-151: one owner for a ridden horse, the rider's mount path -- the horse you sit on (and one a partner's figure rides) is never a puppet, bound, parked, hidden or frozen by the mod, and the host's stream for it waits (default on): mp_ride_owner on|off; bare = report")

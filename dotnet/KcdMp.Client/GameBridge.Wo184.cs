@@ -574,6 +574,7 @@ public partial class GameBridge
             Volatile.Write(ref _w184LinePendingSince, 0);
             Console.WriteLine($"WO184-SNAP recovered: {(c!.Value.Result == 1 ? "the engine's own CancelPendingSaveGame (the call every load makes) cleared the pending save" : "the engine had nothing pending any more")} -- a fresh snapshot is asked for now");
             _ = W164SendAsync(Protocol.JoinTargetHost, Protocol.W164SaveHealth, Wo184Rules.RecoveredWord);
+            await Wo189RecoverSaveBlockingSceneAsync(w.Seq, run);
         }
         else
             Console.WriteLine($"WO184-SNAP NOT recovered: {(!_w184Recover ? "mp_save_recover is off" : c is null ? "the DLL did not answer (no engine cancel here)" : c.Value.Result == 2 ? "the engine's cancel is not armed on this build" : c.Value.Result == 4 ? "the engine still says a save is pending after its own cancel" : "the cancel faulted")} -- the pending save blocks every snapshot until this game restarts or loads");

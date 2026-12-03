@@ -278,6 +278,26 @@ public static class Wo189Rules
         }
     }
 
+    /// <summary>
+    /// Impatient Fork (0.65.6.3): decides whether a 60 s stuck joiner save should interrupt a wedged interactive scene
+    /// (e.g. an AutoFinish=false fader blocking PlayerProfileManager[0x8]) via C_CutscenePlayer::Interrupt.
+    /// Returns (ShouldInterrupt, TargetCfg): TargetCfg == 0 means queue-wide interrupt when a scene is open on a repeat stall.
+    /// </summary>
+    public static (bool ShouldInterrupt, ulong TargetCfg) DecideStuckSaveSceneInterrupt(
+        ReadyRead? ready,
+        (bool Active, bool InProgress, ulong Cfg)? cutscene,
+        bool sharedScenePlaying,
+        int stuckRun,
+        int openScenes)
+    {
+        if (sharedScenePlaying) return (false, 0);
+        if (ready is not { Armed: true, Ready: false }) return (false, 0);
+        if (!ready.NotReady.Contains("PlayerProfileManager", StringComparison.OrdinalIgnoreCase)) return (false, 0);
+        if (cutscene is { Active: true, Cfg: > 0 } cs) return (true, cs.Cfg);
+        if (stuckRun >= 2 && openScenes > 0) return (true, 0);
+        return (false, 0);
+    }
+
     // ================================================================ F: the barrier's two waits
 
     /// <summary>F: the concept paths of a barrier module's two waits, for a cutscene holder named "&lt;quest&gt;_(un)streamBarrierCH" (data names).</summary>

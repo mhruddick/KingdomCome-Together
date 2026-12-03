@@ -33,6 +33,7 @@ public partial class GameBridge
         {
             case "w189_cfg": Wo189OnCfg(arg); return;
             case "w189_test": if (W189Test) _ = Wo189TestAsync(arg); return;
+            case "w189_unstuck_scene": _ = Wo189InterruptStuckSceneAsync("manual-" + (arg ?? "scene"), "mp_unstuck scene", allowAnyCfg: true); return;
         }
     }
 
@@ -413,6 +414,60 @@ public partial class GameBridge
     }
 
     private int _w189CutBusy;
+
+    /// <summary>
+    /// Impatient Fork (0.65.6.3): aborts a stuck joiner fader/interactive scene via C_CutscenePlayer::Interrupt,
+    /// restores faders/HUD, and kicks any owed snapshot so PlayerProfileManager[0x8] can save again.
+    /// </summary>
+    private async Task<bool> Wo189InterruptStuckSceneAsync(string name, string why, bool allowAnyCfg = false)
+    {
+        if (!W137Joiner) return false;
+        if (!allowAnyCfg && !_w189Release) return false;
+        try
+        {
+            var cs = await _combat.Wo189CutsceneAsync();
+            ulong targetCfg = cs is { Active: true, Cfg: > 0 } a ? a.Cfg : 0ul;
+            if (targetCfg == 0 && !allowAnyCfg) return false;
+            byte? ir = await _combat.Wo189CutsceneReleaseAsync(2, targetCfg);
+            Console.WriteLine($"WO189-CUTSCENE interrupt '{name}' ({why}, cfg=0x{targetCfg:X}) -> result={(ir?.ToString() ?? "no answer")} (1=interrupted, 0=none/changed, 2=not-armed, 3=fault, 5=refused)");
+            if (ir == 1)
+            {
+                Interlocked.Increment(ref _w189CutInterrupts);
+                _w189Cut.Clear();
+                _w189Pos.Reset();
+                _ = ExecLuaAsync("pcall(function() System.SetCVar(\"wh_ui_FaderSuspend\", 0) end); if KCD2MP_W172HudRestore then pcall(KCD2MP_W172HudRestore, \"w189-interrupt\") end");
+                _ = Wo184KickAsync();
+                return true;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or OperationCanceledException or ObjectDisposedException) { }
+        return false;
+    }
+
+    /// <summary>Called after a joiner snapshot times out at 60 s: if PlayerProfileManager[0x8] is wedged by a stuck scene, interrupt it.</summary>
+    private async Task Wo189RecoverSaveBlockingSceneAsync(uint seq, int stuckRun)
+    {
+        if (!W137Joiner || !_w189Release) return;
+        try
+        {
+            var ready = await Wo189ReadyAsync();
+            var cs = await _combat.Wo189CutsceneAsync();
+            var (should, targetCfg) = Wo189Rules.DecideStuckSaveSceneInterrupt(ready, cs, Wo194AnySharedSceneRunning(), stuckRun, _w189Pos.Open);
+            if (!should) return;
+            Console.WriteLine($"WO189-CUTSCENE host save seq={seq} stuck on {ready?.NotReady} with {(targetCfg != 0 ? $"active cutscene cfg=0x{targetCfg:X}" : $"{_w189Pos.Open} open scene(s)")} -- calling C_CutscenePlayer::Interrupt to unblock BeforeGameSave");
+            byte? ir = await _combat.Wo189CutsceneReleaseAsync(2, targetCfg);
+            Console.WriteLine($"WO189-CUTSCENE save-unblock Interrupt result={(ir?.ToString() ?? "no answer")}");
+            if (ir == 1)
+            {
+                Interlocked.Increment(ref _w189CutInterrupts);
+                _w189Cut.Clear();
+                _w189Pos.Reset();
+                _ = ExecLuaAsync("pcall(function() System.SetCVar(\"wh_ui_FaderSuspend\", 0) end); if KCD2MP_W172HudRestore then pcall(KCD2MP_W172HudRestore, \"w189-save-unblock\") end");
+                await W164NoticeAsync("Cleared a stuck background scene that was blocking character saves -- retrying save now.");
+            }
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or OperationCanceledException or ObjectDisposedException) { }
+    }
 
     private async Task Wo189CutsceneTickAsync(long now)
     {

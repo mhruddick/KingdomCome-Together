@@ -276,6 +276,17 @@ inline bool is_horse_dispose_parent(const char* parentName) {
     return icontains(parentName, "replaceplayerhorse") || icontains(parentName, "disposeold");
 }
 
+// Impatient Fork (0.65.6.3): a host-mirrored quest dice minigame (e.g. Miri Fajta's Voivode dice round) fires
+// questDice's AutoFinish=false fader (dice_preMinigameFader / dice_cutsceneHolder) on the joiner even though only
+// the host plays the minigame. Because FinishCutscene only fires on the machine running the dice minigame, the
+// joiner's InteractiveSceneManager stays jammed forever and blocks BeforeGameSave (PlayerProfileManager[0x8]).
+// When the joiner starts dice themselves, ownChain is true and it runs normally; busy handlers (NoStart) also pass.
+inline bool is_joiner_minigame_fader(uint8_t role, Kind k, Scene scene, bool ownChain, const char* path, const Cfg& c) {
+    if (role != kRoleJoiner || !c.joined || !c.puppets || k != Kind::SceneStarter || ownChain) return false;
+    if (scene == Scene::NoStart) return false;
+    return icontains(path, "questdice") || icontains(path, "dice_cutsceneholder") || icontains(path, "dice_preminigamefader");
+}
+
 // A soul-typed port, by its rttr type name ("wh::rpgmodule::I_Soul*", "wh::rpgmodule::Souls", ...).
 inline bool is_soul_type(const char* typeName) {
     return icontains(typeName, "I_Soul") || icontains(typeName, "::Souls") || icontains(typeName, "C_Soul");

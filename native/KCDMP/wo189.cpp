@@ -574,9 +574,9 @@ uint8_t handle(uint8_t op, const uint8_t* body, size_t len, uint8_t* out, size_t
             uint64_t want = 0; std::memcpy(&want, body + 2, 8);
             void* cfg = nullptr; uint8_t prog = 0;
             if (!rd(pl, kPlayerActive, &cfg) || !rd(pl, kPlayerInProgress, &prog)) { out[0] = 3; return wo163::kROk; }
-            if (!cfg || reinterpret_cast<uint64_t>(cfg) != want) { out[0] = 0; logf("WO189-CUTSCENE release refused: the player's active configuration changed (now %p)", cfg); return wo163::kROk; }
-            const void* ref = static_cast<char*>(pl) + kPlayerActive;
             if (body[1] == 1) {
+                if (!cfg || reinterpret_cast<uint64_t>(cfg) != want) { out[0] = 0; logf("WO189-CUTSCENE release refused: the player's active configuration changed (now %p)", cfg); return wo163::kROk; }
+                const void* ref = static_cast<char*>(pl) + kPlayerActive;
                 if (prog) { out[0] = 0; logf("WO189-CUTSCENE release refused: the cutscene is in progress already"); return wo163::kROk; }
                 KCDMP_FAULT_CALL(site, "wo189::PlayCutscene");
                 if (!fault::guarded(site, [&] { g_play(pl, ref); })) { out[0] = 3; logf("WO189-CUTSCENE PlayCutscene FAULTED"); return wo163::kROk; }
@@ -586,6 +586,7 @@ uint8_t handle(uint8_t op, const uint8_t* body, size_t len, uint8_t* out, size_t
                      "in_progress=%d [n=%u]", prog ? 1 : 0, c_releases.load());
                 out[0] = 1;
             } else if (body[1] == 2) {
+                if (want != 0 && (!cfg || reinterpret_cast<uint64_t>(cfg) != want)) { out[0] = 0; logf("WO189-CUTSCENE interrupt refused: the player's active configuration changed (now %p)", cfg); return wo163::kROk; }
                 if (!g_interrupt) { out[0] = 2; logf("WO189-CUTSCENE Interrupt not armed (its slot was not found)"); return wo163::kROk; }
                 KCDMP_FAULT_CALL(site, "wo189::Interrupt");
                 if (!fault::guarded(site, [&] { g_interrupt(pl); })) { out[0] = 3; logf("WO189-CUTSCENE Interrupt FAULTED"); return wo163::kROk; }
