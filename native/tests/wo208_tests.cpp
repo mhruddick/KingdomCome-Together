@@ -123,6 +123,20 @@ int wo208_tests(int* passed) {
         WCHECK(!parse_feed("x 5 cm 0", &s) && !parse_feed("t 5 cm 0 s FullBody C 1 2 3 4 0102 ab", &s), "a malformed line is refused");
     }
 
+    // ---- PR11 32: the partner copy's moves its NPC on the host shows (fragment names from the field's logs and probes)
+    WCHECK(pr11_mirror_frag("CombatAttackGen") && pr11_mirror_frag("CombatAttackSpecial") && pr11_mirror_frag("CombatAttackCombo"), "attacks are shown");
+    WCHECK(pr11_mirror_frag("CombatAttackSyncGen"), "a sync attack too (the engine plays its fallback when it has no partner)");
+    WCHECK(pr11_mirror_frag("CombatAttackFailedPB"), "an attack failed on a perfect block is the attacker's own move: shown");
+    WCHECK(pr11_mirror_frag("CombatDodgeBack") && pr11_mirror_frag("CombatFeint"), "dodges and feints are shown");
+    WCHECK(!pr11_mirror_frag("CombatHitGen") && !pr11_mirror_frag("CombatHitLowMovementGen") && !pr11_mirror_frag("CombatHitTorso"), "hit reactions are the replay's");
+    WCHECK(!pr11_mirror_frag("CombatBlockGen") && !pr11_mirror_frag("CombatPreblock"), "blocks are the replay's and the guard's");
+    WCHECK(!pr11_mirror_frag("CombatDeathGen") && !pr11_mirror_frag("CombatKnockdown") && !pr11_mirror_frag("DeathFront"), "deaths and knockdowns never");
+    WCHECK(!pr11_mirror_frag("CombatIdle") && !pr11_mirror_frag("CombatTurnBig") && !pr11_mirror_frag("CombatMovement") && !pr11_mirror_frag("MotionIdle"),
+           "the base is the NPC's own");
+    WCHECK(!pr11_mirror_frag("WeaponHolsterFull") && !pr11_mirror_frag("WeaponDraw"), "weapon moves are the NPC's own");
+    WCHECK(!pr11_mirror_frag("CombatClinchAttack"), "a clinch needs both bodies");
+    WCHECK(!pr11_mirror_frag("SittingIdle") && !pr11_mirror_frag("") && !pr11_mirror_frag(nullptr), "anything else, nothing");
+
     *passed = g_pass;
     return g_fail;
 }

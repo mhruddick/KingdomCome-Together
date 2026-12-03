@@ -3,18 +3,23 @@
 // content belong to Warhorse Studios and PLAION. Unofficial, free, not affiliated with or endorsed by them.
 // WO-173: the joiner's real hits on the host (wo173.h).
 #include "wo173.h"
+#include "wo225.h"
 #include "wo173_rules.h"
 
 #include <windows.h>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "anchors.h"
+#include "blow_ledger.h"
+#include "wo222.h"
+#include "wo223.h"
 #include "buffs.h"
 #include "engine.h"
 #include "fault_guard.h"
@@ -106,6 +111,7 @@ const void* g_vftGameRules = nullptr;
 std::atomic<uint32_t> c_chCalls{0}, c_chHandled{0}, c_chRefused{0};
 void* const* g_vftHitAction = nullptr;   // WO-178
 std::atomic<uint32_t> c_playerRecoil{0}, c_playerKept{0};
+std::atomic<uint32_t> c_parityAlive{0};   // WO-222 A: blows on an NPC fighting the striking figure out of combat mode, offered the reaction
 uintptr_t g_setAction = 0;
 
 struct Pending {
@@ -139,6 +145,17 @@ std::unordered_map<uint32_t, std::vector<uint8_t>> g_heldDone;   // id -> op 18'
 uint32_t g_heldSeq = 0;
 std::atomic<uint32_t> c_held{0}, c_heldEngine{0}, c_heldRaw{0}, c_heldOther{0}, c_floorStopped{0}, c_medianCapped{0};
 std::atomic<uint32_t> c_corrRetired{0}, c_noValues{0};   // WO-210 C.4
+// Hit fix (after 0.63.9): the joiner's blow on an NPC that is not in a fight. Such an NPC has no combat actor on the host, the replay
+// refused it (no-victim-combat-actor) and -- with the raw path retired (WO-210 C.4) and the joiner's blows carrying no numbers (E.2) --
+// nothing was applied, so the NPC never entered a fight and every later blow was refused the same way. Now the victim gets its combat
+// actor the engine's own way for the blow (wo165 Request createVictimCa); a victim that cannot have one (the engine says no) takes the
+// joiner's own numbers the capped raw way when the blow carries any. KCDMP_VICTIM_CA=off in the game's environment is the old behaviour.
+std::atomic<uint32_t> c_victimCaMade{0}, c_victimCaNone{0}, c_noCaRaw{0};
+// PR11 19 (host): the chance (0-100) an NPC fighting a partner's figure blocks his blow; its WO-225 switch (mp_w225_status) (as 0.63.9:
+// the engine never saw a block). Default 55: the guards of the field's fight defended none of 11 blows.
+uint8_t pr11_npc_block_pct() { return wo225::on(wo225::kBitBlockPct) ? 55 : 0; }   // WO-225: mp_w225_block_pct (PR11 19)
+
+bool victim_ca_fix_on() { return wo225::on(wo225::kBitVictimCa); }   // WO-225: mp_w225_victim_ca
 // WO-178 C4 (2): the engine's own stamina cost of a landed blow, per NPC and attack kind, and per kind alone (main thread).
 std::unordered_map<uint64_t, kcdmp::wo178rules::Ring> g_medNpc;
 std::unordered_map<int, kcdmp::wo178rules::Ring> g_medKind;
@@ -374,8 +391,25 @@ uint8_t do_real_hit(const uint8_t* body, size_t len, uint8_t* out, size_t cap, s
         wo165::Request rq{};
         rq.attackerEid = avatarEid; rq.victimEid = veid; rq.fields = f;
         rq.strikeForCall = strikeForCall;
+        rq.npcBlockPct = motion::is_avatar_eid(veid) ? 0 : pr11_npc_block_pct();   // PR11 19: an NPC defends a partner's blow by chance
+        if (ab[24] & 0x10) rq.pr11Verdict = (ab[24] & 0x20) ? 2 : 1;   // PR11 30 stage 2: the partner's engine judged it in his local duel
         rq.flags = wo165::kFlagSkipFilter | wo165::kFlagIntended | (g_reactOn.load() && !g_reactFaulted.load() ? wo165::kFlagReact : 0);
+        // the hit fix: a victim with no combat actor yet (not in a fight) gets one the engine's own way for this blow
+        bool hadCa = true;
+        if (victim_ca_fix_on() && !motion::is_avatar_eid(veid)) {
+            void* ca0 = nullptr; void* model0 = nullptr;
+            hadCa = motion::combat_parts(veid, false, &ca0, &model0);
+            rq.createVictimCa = !hadCa;
+        }
         rr = wo165::replay(rq);
+        if (!hadCa) {
+            void* ca1 = nullptr; void* model1 = nullptr;
+            const bool made = motion::combat_parts(veid, false, &ca1, &model1);
+            const uint32_t k = (made ? c_victimCaMade : c_victimCaNone).fetch_add(1) + 1;
+            if (k <= 50 || k % 100 == 0)
+                logf("WO173-HIT npc=%s had no combat actor (not in a fight): %s [n=%u]", name.c_str(),
+                     made ? "it got one the engine's own way, the engine judges this blow" : "it has none after the ask (not combat-capable, or the replay stopped earlier)", k);
+        }
         if (rr.reason != wo165::kOk) {
             fb = Fallback::Replay;
             static unsigned s_said = 0;
@@ -388,6 +422,13 @@ uint8_t do_real_hit(const uint8_t* body, size_t len, uint8_t* out, size_t cap, s
     hits::AttribResult ar{};
     uint8_t applied = 0;
     float stApplied = 0, hpApplied = 0;
+    // the hit fix: the victim has no combat actor and the engine gives it none -- its own engine can never judge this blow; when the
+    // joiner's game judged it (the blow carries his numbers), they are applied the capped raw way, as before WO-210 C.4
+    const bool rawForNoCa = victim_ca_fix_on() && fb == Fallback::Replay && rr.reason == wo165::kNoVictim && pre.victimFound && (st > 0.0f || hp > 0.0f);
+    if (rawForNoCa) {
+        const uint32_t k = c_noCaRaw.fetch_add(1) + 1;
+        if (k <= 50 || k % 100 == 0) logf("WO173-HIT npc=%s has no combat actor and gets none: the joiner's own numbers applied the capped raw way (st %.2f hp %.2f) [n=%u]", name.c_str(), st, hp, k);
+    }
     if (fb == Fallback::None) {
         // the engine applied the blow: only the victim-side history, the skirmish and (switch) the threat of WO-121's path run.
         // WO-210 C.4: the echo guard is told what the engine took, read now (the core applied it in the call), never the joiner's number --
@@ -416,8 +457,9 @@ uint8_t do_real_hit(const uint8_t* body, size_t len, uint8_t* out, size_t cap, s
         p.clientHit = rr.clientHit;
     } else if (routes_nowhere(fb)) {
         c_kept.fetch_add(1);   // WO-176 (A1): no engine, no raw blow -- the agent tells the joiner the fight is the story's
-    } else if (wo210::fix_on(wo210rules::kFixNoJoinerValues)) {
+    } else if (wo210::fix_on(wo210rules::kFixNoJoinerValues) && !rawForNoCa) {
         // WO-210 C.4: a blow the host's engine did not judge is not applied from the joiner's numbers (the twin keeps the capped raw path)
+        // (the hit fix: but a victim the engine can never judge -- no combat actor, none to be had -- takes them the capped raw way below)
         const uint32_t k = c_noValues.fetch_add(1) + 1;
         if (k <= 50 || k % 100 == 0)
             logf("WO210-BLOW npc=%s not applied: %s -- the host's engine judges the joiner's blows, his numbers are never applied [n=%u]", name.c_str(), fallback_name(fb), k);
@@ -442,6 +484,10 @@ uint8_t do_real_hit(const uint8_t* body, size_t len, uint8_t* out, size_t cap, s
     }
     p.fb = fb;
     if (veid) g_pending.push_back(p);
+    // WO-222 A.0: the blow ledger's record (what the body was doing, what it did next)
+    if (veid) blow_ledger::on_figure_blow(veid, p.engine ? static_cast<uint8_t>(rr.outcome == wo165::Outcome::Hit ? 1 : rr.outcome == wo165::Outcome::Blocked ? 2
+                                                  : rr.outcome == wo165::Outcome::PerfectBlock ? 3 : rr.outcome == wo165::Outcome::Broken ? 4 : 0) : 0,
+                                          rr.react, rr.reactKind, heldS, f.type, f.zone, f.strength, static_cast<uint8_t>(fb));
     out[0] = applied;
     out[1] = static_cast<uint8_t>(rr.outcome);
     out[2] = static_cast<uint8_t>(fb);
@@ -508,7 +554,19 @@ uint8_t react(void* aCa, void* vCa, uint8_t* result, int32_t* kindOut) {
     const ReactionSites& s = g_sites;
     bool alive = false, own = false, flag = false;
     if (!call_b1(s.alive, vCa, &alive)) { react_off("the victim's can-react test"); return static_cast<uint8_t>(React::Fault); }
-    if (!alive) return static_cast<uint8_t>(React::NotAlive);
+    if (!alive) {
+        // WO-222 A (react_parity, the host): an NPC that fights the joiner's figure reads out of combat mode (combat mode is the local
+        // player's fight's: WO-147), so the engine finds it cannot react -- where the host's own player, the one it would be fighting,
+        // gets its reaction. A blow of the figure it fights is offered the reaction as the host's player's blow would be.
+        void* opp = wo222::on(wo222::kBitReactParity) && wo222::role() == 1 && aCa != motion::player_combat_actor() ? motion::opponent_ca(vCa) : nullptr;
+        if (!opp || opp != aCa) return static_cast<uint8_t>(React::NotAlive);
+        // WO-223 D: with the figure's fights real skirmishes the engine counts such a body in combat mode at most blows and this
+        // branch is not reached; it is reached for the rest, and the offer is made there as before (never stacked: the engine
+        // refused). mp_w223_combat_mode off leaves those to the engine's word alone
+        if (wo223::retire_parity_offer()) return static_cast<uint8_t>(React::NotAlive);
+        const uint32_t k = c_parityAlive.fetch_add(1) + 1;
+        if (k <= 40 || k % 100 == 0) logf("WO222-REACT the victim fights the figure that struck it, out of combat mode -- its reaction is offered as to the host's own blow [n=%u]", k);
+    }
     if (!call_b1(s.ownReaction, vCa, &own)) { react_off("the victim's own-action test"); return static_cast<uint8_t>(React::Fault); }
     if (own) return static_cast<uint8_t>(React::Own);
     if (!call_b1(s.attackerFlag, aCa, &flag)) { react_off("the attacker's flag"); return static_cast<uint8_t>(React::Fault); }
@@ -614,7 +672,11 @@ uint8_t handle(uint8_t op, const uint8_t* body, size_t len, uint8_t* out, size_t
     switch (op) {
         case kOpRealHit: {
             bool held = false;
-            const uint8_t r = do_real_hit(body, len, out, cap, outLen, true, &held, -1.0);
+            // WO-222 A (react_parity): never held -- a host's own blow lands the moment its blade touches; the hold applied the joiner's up
+            // to 0.8 s later, after the body had started its own attack (the engine then finds it cannot react). The figure reads Striking
+            // for the processor's call alone (WO-210 C.4's way) when its own window is not open. The twin keeps WO-178's hold.
+            const bool mayHold = !wo222::on(wo222::kBitReactParity);
+            const uint8_t r = do_real_hit(body, len, out, cap, outLen, mayHold, &held, -1.0);
             if (r != wo163::kROk || !held) return r;
             // WO-178 C4 (1): applied = 4 (held) and the hold's id in the seq field; op 28 answers once tick has run it
             Held h{};

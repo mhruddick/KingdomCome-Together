@@ -30,10 +30,33 @@ int wo200_tests(int* passed) {
            && method_kind("ClearPlayerHorse") == Method::PlayerHorse, "player horse assignments");
     WCHECK(method_kind("wh::rpgmodule::AddBuff") == Method::AddBuff && method_kind("SetState") == Method::SetState, "body effects by soul");
     WCHECK(method_kind("TakeDamage") == Method::Damage && method_kind("Revive") == Method::Damage
-           && method_kind("wh::rpgmodule::Kill") == Method::Damage, "KillNpc's TakeDamage, Revive, Kill");
+           && method_kind("wh::rpgmodule::Kill") == Method::KillSoul, "KillNpc's TakeDamage, Revive, Kill");
     WCHECK(method_kind("CreateItems") == Method::Items && method_kind("MoveItems") == Method::Items, "inventories");
     WCHECK(method_kind("math::boolean::Or") == Method::Other && method_kind("GetState") == Method::Other, "pure logic and reads run");
     WCHECK(method_kind(nullptr) == Method::Other && method_kind("") == Method::Other, "no name: other");
+
+    // ---- WO-221 D.1 (opt-in horse_pass) & M3 (default decide) ----
+    WCHECK(method_kind("ReplacePlayerHorse") == Method::PlayerHorse && method_kind("wh::rpgmodule::Kill") == Method::KillSoul, "the horse methods");
+    WCHECK(decide(kRoleHost, Kind::Function, Method::PlayerHorse, Target::Unknown, true, false, false, false, on) == Verdict::TalkerOnlyHost &&
+           decide(kRoleHost, Kind::Function, Method::KillSoul, Target::Other, true, false, false, false, on) == Verdict::Run,
+           "M3 decide gates PlayerHorse as TalkerOnlyHost while ordinary KillSoul runs; WO-221 horse_pass runs ahead of decide when mp_own_horse is on");
+    WCHECK(horse_pass(kRoleHost, Kind::Function, Method::PlayerHorse, true, false, false, false, false, true) == HorsePass::Replace,
+           "host, a joiner's replay closure: ReplacePlayerHorse is passed through");
+    WCHECK(horse_pass(kRoleHost, Kind::Function, Method::PlayerHorse, false, false, false, false, false, true) == HorsePass::No,
+           "host, its own conversation or quest: its own horse is set as alone");
+    WCHECK(horse_pass(kRoleJoiner, Kind::Function, Method::PlayerHorse, false, true, true, false, false, true) == HorsePass::Replace,
+           "joiner, the mirror of the host's own conversation: passed through");
+    WCHECK(horse_pass(kRoleJoiner, Kind::Function, Method::PlayerHorse, false, false, true, false, false, true) == HorsePass::No &&
+           horse_pass(kRoleJoiner, Kind::Function, Method::PlayerHorse, false, true, false, false, false, true) == HorsePass::No,
+           "joiner, his own purchase (or not joined): his own game sets his horse");
+    WCHECK(horse_pass(kRoleHost, Kind::Function, Method::KillSoul, true, false, false, true, true, true) == HorsePass::Kill,
+           "the Kill of the same library instance while the pass runs: the old horse's disposal, passed through");
+    WCHECK(horse_pass(kRoleHost, Kind::Function, Method::KillSoul, true, false, false, true, false, true) == HorsePass::No &&
+           horse_pass(kRoleHost, Kind::Function, Method::KillSoul, true, false, false, false, true, true) == HorsePass::No,
+           "any other Kill runs (another library; no pass in flight)");
+    WCHECK(horse_pass(kRoleHost, Kind::Function, Method::PlayerHorse, true, false, false, false, false, false) == HorsePass::No &&
+           horse_pass(kRoleHost, Kind::Behaviour, Method::PlayerHorse, true, false, false, false, false, true) == HorsePass::No,
+           "the switch off (0.65.0), or not a function node: nothing is passed");
 
     // ---- I.5: no quest behaviours on puppets (the joiner in the host's world) ----
     for (Kind k : {Kind::Behaviour, Kind::EntityContext, Kind::SchedulerLink, Kind::Interrupt}) {
@@ -97,9 +120,9 @@ int wo200_tests(int* passed) {
            "ReplacePlayerHorse mirrored from the host's talk: never overwrites the joiner's horse");
     WCHECK(decide(kRoleJoiner, Kind::Function, Method::PlayerHorse, Target::Unknown, false, false, false, false, on) == Verdict::Run,
            "ReplacePlayerHorse in the joiner's own talk: runs on the joiner's machine");
-    WCHECK(decide(kRoleHost, Kind::Function, Method::Damage, Target::Other, true, false, false, false, on, Scene::Unknown, true) == Verdict::TalkerOnlyHost,
+    WCHECK(decide(kRoleHost, Kind::Function, Method::KillSoul, Target::Other, true, false, false, false, on, Scene::Unknown, true) == Verdict::TalkerOnlyHost,
            "Kill inside replaceplayerhorse_disposeoldifexists in the joiner's closure: never kills the host's PreviousHorse");
-    WCHECK(decide(kRoleHost, Kind::Function, Method::Damage, Target::Other, true, false, false, false, on, Scene::Unknown, false) == Verdict::Run,
+    WCHECK(decide(kRoleHost, Kind::Function, Method::KillSoul, Target::Other, true, false, false, false, on, Scene::Unknown, false) == Verdict::Run,
            "Kill on an ordinary NPC outside horse-dispose in the joiner's closure: still runs on the host");
     WCHECK(is_horse_dispose_parent("replaceplayerhorse_disposeoldifexists") && is_horse_dispose_parent("ReplacePlayerHorse_1")
            && !is_horse_dispose_parent("killnpc_bandit"), "horse dispose parent libraries");

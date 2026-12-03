@@ -93,7 +93,8 @@ public partial class GameBridge
         string hostWhy = sw is not null ? "-" : !named ? "no-attacker" : missile ? "missile" : pair.Why;
         // WO-208 B (mp_defence_local): the joiner's own engine judges this copy's blow -- the host waits for its outcome and sends no
         // verdict when it comes; none in time: the host's verdict, as before
-        if (named && !missile && W208("defence_local"))
+        bool grab = named && !missile && sw is { } gs && Wo223GrabBlow(ghost, attacker, gs.Row, verdict);   // WO-223 C: no wait for a grab's blow
+        if (named && !missile && W208("defence_local") && !grab)
         {
             var d = await Wo208AwaitOutcomeAsync(ghost, attacker);
             if (d.Judged)
@@ -186,6 +187,15 @@ public partial class GameBridge
         // host when one arrives (a role change in flight) applies it all the same and says so in the line below
         long now = Environment.TickCount64;
         string by = m.Attacker.Length > 0 ? m.Attacker : "-";
+        // PR11 30: a copy in a local duel strikes this player with its own brain, judged by this engine -- the host's NPC's blow on the
+        // figure is not this fight's (applying it too would hit him twice)
+        if (m.Attacker.Length > 0 && Pr11DuelActive(m.Attacker))
+        {
+            long kd = Interlocked.Increment(ref _pr11DuelVerdictsDropped);
+            if (kd <= 40 || kd % 50 == 0)
+                Console.WriteLine(FormattableString.Invariant($"PR11-30 host verdict dropped by={by} hid={hitId} dmg={m.Health:F1}/{m.Stamina:F1} -- the local duel's own blows count here [n={kd}]"));
+            return;
+        }
         if (!_w161Dedupe.Accept(src, hitId, now))
         {
             _w161Stats.Dup();
@@ -265,6 +275,7 @@ public partial class GameBridge
         var c2 = hasDamage ? await Wo165VictimDecidesAsync(hitId, m, ct) : null;
         bool byEngine = c2 is { } e2 && e2.Call != Wo165Rules.DamageCall.FallbackApplyHost;
         bool applied = byEngine || (hasDamage && await ApplyPlayerHitAsync(m.Health, m.Stamina, ct));
+        if (applied && !byEngine && hasDamage && m.Attacker.Length > 0) Wo222NoteApplied(m.Attacker, hitId, m.Health, m.Stamina, m.Verdict);   // WO-222 C
         if (c2 is { } e3)
         {
             HitVerdict said = e3.Call == Wo165Rules.DamageCall.FallbackApplyHost ? m.Verdict : e3.Outcome;

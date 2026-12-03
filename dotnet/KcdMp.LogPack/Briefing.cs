@@ -24,6 +24,9 @@ public static class Briefing
         public string? AnimError;
         /// <summary>WO-215 G: the session probe's file (the whole session, one body a line); null when the bundle has none.</summary>
         public AnimStream? AnimSession;
+        /// <summary>WO-221 F: what the launch filter kept and left out (the native log, the detail probe, the session probe); null: not read.</summary>
+        public LaunchFilter.Result? NativeLaunch, AnimLaunch, SessionLaunch;
+        public string? NativeEntry;
     }
 
     public static Input Read(IReadOnlyList<SourceFile> sources)
@@ -61,14 +64,18 @@ public static class Briefing
             var parts = sources.Where(s => s.EntryName == AnimStream.SessionPrevEntry).Concat(sources.Where(s => s.EntryName == AnimStream.SessionEntry)).ToList();
             if (parts.Count == 0) return;
             var st = new AnimStream();
+            var rows = new List<string>();
             foreach (var p in parts)
             {
                 byte[]? bytes = Packer.Read(p);
                 if (bytes is null) continue;
                 using var r = new StreamReader(new MemoryStream(bytes, false), Encoding.UTF8, false, 1 << 16);
                 string? l;
-                while ((l = r.ReadLine()) is not null) st.AddLine(l);
+                while ((l = r.ReadLine()) is not null) rows.Add(l);
             }
+            // WO-221 F: the file before this one (.1) is whatever launch last filled it: only this launch's rows are the session
+            inp.SessionLaunch = LaunchFilter.ProbeNewest(rows);
+            foreach (var l in inp.SessionLaunch.Lines) st.AddLine(l);
             st.Finish();
             inp.AnimSession = st;
         }
@@ -87,7 +94,18 @@ public static class Briefing
             byte[]? bytes = whole is not null ? Packer.Read(whole)
                           : AnimBundle.Join(pieces.Select(p => (p.EntryName, Packer.Read(p) ?? Array.Empty<byte>())), AnimStream.BundleEntry);
             if (bytes is null) { inp.AnimError = "the file could not be opened"; return; }
-            inp.Anim = AnimDetect.Analyse(AnimStream.Parse(bytes));
+            // WO-221 F: this launch's rows only
+            var rows = new List<string>();
+            using (var r = new StreamReader(new MemoryStream(bytes, false), Encoding.UTF8, false, 1 << 16))
+            {
+                string? l;
+                while ((l = r.ReadLine()) is not null) rows.Add(l);
+            }
+            inp.AnimLaunch = LaunchFilter.ProbeNewest(rows);
+            var st = new AnimStream();
+            foreach (var l in inp.AnimLaunch.Lines) st.AddLine(l);
+            st.Finish();
+            inp.Anim = AnimDetect.Analyse(st);
         }
         catch (Exception ex) { inp.AnimError = ex.GetType().Name + ": " + ex.Message; }
     }
@@ -106,6 +124,8 @@ public static class Briefing
         sb.Append("Written by the bug report itself (WO-202). Times are this machine's clock.\n\n");
         var (bv, bid) = BuildOf(inp);   // WO-211 0.2: the build id in the first lines (the installer's name carries the same)
         sb.Append($"**Build:** {bv} build {bid}\n\n");
+        sb.Append(OfficialLine(inp));   // WO-224 C: the project's own build, or not
+        try { sb.Append(LaunchLine(inp)); } catch { }   // WO-221 F
         // WO-218 F.4: this machine's queue first -- every number below is late by it
         try { sb.Append(W218Section.Section(AgentLines(inp).ToList())); }
         catch (Exception ex) { sb.Append($"{W218Section.Heading}\n\n(not read: {ex.GetType().Name}: {ex.Message})\n\n"); }
@@ -186,8 +206,28 @@ public static class Briefing
         return start;
     }
 
-    private static IEnumerable<string> NativeLines(Input inp) =>
-        inp.Logs.Where(kv => kv.Key.StartsWith("kcdmp-native", StringComparison.OrdinalIgnoreCase)).OrderBy(kv => kv.Key, StringComparer.Ordinal).SelectMany(kv => kv.Value);
+    /// <summary>WO-221 F: the native log's lines of this launch only -- one file (the DLL's own, else its mirror: they hold the same
+    /// lines and both were counted before), and of it the newest launch's lines. Read once per briefing.</summary>
+    private static IEnumerable<string> NativeLines(Input inp)
+    {
+        if (inp.NativeLaunch is null)
+        {
+            inp.NativeEntry = LaunchFilter.PickNative(inp.Logs.Keys);
+            inp.NativeLaunch = LaunchFilter.NativeNewest(inp.NativeEntry is null ? Array.Empty<string>() : inp.Logs[inp.NativeEntry]);
+        }
+        return inp.NativeLaunch.Lines;
+    }
+
+    /// <summary>WO-221 F: one line that says which launch every count below is of, and what was left out.</summary>
+    private static string LaunchLine(Input inp)
+    {
+        _ = NativeLines(inp);
+        static string One(string what, LaunchFilter.Result? r) =>
+            r is null ? $"{what}: none" : r.Launch is null ? $"{what}: {r.Lines.Count} line(s), no launch named (an older DLL: all counted)"
+                                        : $"{what}: launch L{r.Launch}, {r.Lines.Count} line(s) counted, {r.LeftOut} of other launches left out";
+        return $"**This launch only:** {One("the native log" + (inp.NativeEntry is null ? "" : $" ({inp.NativeEntry})"), inp.NativeLaunch)}; "
+             + $"{One("the detail probe", inp.AnimLaunch)}; {One("the session probe", inp.SessionLaunch)}.\n\n";
+    }
 
     // ---- I.1: the crashes, first ----
     private static void Crashes(Input inp, StringBuilder sb)
@@ -298,6 +338,19 @@ public static class Briefing
         return m is null ? ("?", "unknown (an agent older than WO-211)") : (m.Groups[1].Value, m.Groups[2].Value);
     }
     private static readonly Regex BuildLine = new(@"MP-BUILD version=(\S+) build=(\S+)", RegexOptions.CultureInvariant);
+
+    /// <summary>WO-224 C: "Official build &lt;version&gt;" or "Unofficial build ..." as the agent's own offline check said at its start
+    /// (MP-OFFICIAL official=1|0 text="..." reason="..."), the newest. An agent that never said it is older than the check.</summary>
+    public static string OfficialLine(Input inp)
+    {
+        var m = AgentLines(inp).Select(x => OfficialMark.Match(x)).LastOrDefault(x => x.Success);
+        if (m is null) return "**Build status:** not stated (an agent older than 0.65.5 does not check its build)\n\n";
+        bool official = m.Groups[1].Value == "1" && m.Groups[2].Value.StartsWith(OfficialPrefix, StringComparison.Ordinal);
+        return official ? $"**{m.Groups[2].Value}**\n\n" : $"**{UnofficialText}** ({Cut(m.Groups[3].Value, 200)})\n\n";
+    }
+    private const string OfficialPrefix = "Official build ";
+    private const string UnofficialText = "Unofficial build \u2014 Impatient Fork (not made by Kingdom Come: Together)";
+    private static readonly Regex OfficialMark = new("MP-OFFICIAL official=([01]) text=\"([^\"]*)\" reason=\"([^\"]*)\"", RegexOptions.CultureInvariant);
 
     /// <summary>WO-211 F: the role an agent recorded with a mark's snapshot.</summary>
     private static readonly Regex MarkRole = new(@"MP-MARK-SNAP mark=\S+ agent origin=\S+ role=(host|joiner)\b", RegexOptions.CultureInvariant);
@@ -437,6 +490,19 @@ public static class Briefing
         var w197 = agent.LastOrDefault(x => x.Contains("MP-W197-STATS", StringComparison.Ordinal));
         string recoils = w197 is null ? "n/a" : $"recoils {Rx(w197, "recoil_played")}, clinches {Rx(w197, "clinch_played")}";
         o.Add(new Score("recoils and clinches played", recoils, "every one the host's world plays"));
+        // WO-222 E: every swing of this player in a fight -- what it touched, whether the touch went to the host, and why the others did not
+        var w222Sw = native.Where(x => x.Contains("W222-SWING n=", StringComparison.Ordinal)).Select(x => Regex.Match(x, @"reason=(\S+)")).Where(m => m.Success).Select(m => m.Groups[1].Value).ToList();
+        if (w222Sw.Count > 0)
+        {
+            int touched = w222Sw.Count(r => r == "touched");
+            int sent = agent.Count(x => x.Contains("W222-SEND ", StringComparison.Ordinal) && x.Contains(" sent why=", StringComparison.Ordinal));
+            var through = w222Sw.Where(r => r is "in-reach-no-touch" or "not-hostile-here" or "held" or "dead").GroupBy(r => r).Select(g => $"{g.Key} {g.Count()}").ToList();
+            o.Add(new Score("this player's swings: made / touched a body / touches sent / passed through a body (by reason)",
+                $"{w222Sw.Count} / {touched} / {sent} / {(through.Count == 0 ? "0" : string.Join(", ", through))}", "every swing that meets a body counts"));
+        }
+        // WO-223 F: whom the enemies noticed first (the host's mod), and the copies that fought the wrong player (the joiner's DLL)
+        if (Wo223Briefing.NoticeValue(Kcd(inp)) is { } w223N) o.Add(new Score("enemies noticed the host / the joiner first", w223N, "whoever a camp would notice first in single-player"));
+        if (Wo223Briefing.CopyValue(native) is { } w223C) o.Add(new Score("copies fighting the wrong player", w223C, "0 s"));
         var pings = agent.Select(x => Ping.Match(x)).Where(m => m.Success).Select(m => int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture)).ToList();
         o.Add(new Score("message latency (the network ping)", pings.Count == 0 ? "n/a" : $"p99 {Pct(pings, 99)} ms", "p99 < 1000 ms"));
         // WO-204 Act V: the game's own queue lag, a line of its own; a backgrounded game's queue apart (a minimised game runs slow)

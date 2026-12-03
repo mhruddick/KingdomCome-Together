@@ -412,6 +412,17 @@ public partial class GameBridge
                     Interlocked.Increment(ref _w137TalksIn);
                     Wo137Post(() => Wo137HostTalkAsync(src, m.Tok, on, npc));
                     return;
+                case Protocol.QuestAskRouteUse when m.Text is "1" or "0":   // WO-221 F: does this joiner read route lines
+                    Wo221OnRouteUse(src, m.Text == "1");
+                    return;
+                case Protocol.QuestAskHorseBags:   // WO-221 D.4: the owner's horse inventory (only when mp_own_horse + mp_saddlebags are on)
+                case Protocol.QuestAskBagAnswer:   //             his answer to the partner's take
+                    if (W221OwnHorse && W221On("saddlebags")) Wo221OnBagAsk(src, m.Kind, m.Tok, m.Text);
+                    return;
+                case Protocol.QuestAskOwnHorse when W221OwnHorse && (m.Text == "-" || Wo137Text.IsNpc(m.Text)):
+                    // WO-221 D.1: opt-in fallback when mp_own_horse is switched on (M3 is primary on this fork)
+                    Wo221OnHorseClaim(src, m.Tok, m.Text);
+                    return;
                 case Protocol.QuestAskOwnHorse when M3HorseRules.TryParseOwnHorseAsk(m.Text, out string? horse, out var tackClasses):
                     // WO-160 6 + M3: the joiner's own horse (including bracketed names, "-" when cleared, and optional tack classes)
                     M3OnHostOwnHorseAsk(src, horse, tackClasses);
@@ -836,6 +847,7 @@ public partial class GameBridge
                 if (f.Length >= 2 && f[0] is "on" or "off" && Wo137Text.IsNpc(f[1])) Wo141OnTalk(f[0] == "on", f[1]);
                 return;
             case "w160_ownhorse":  // WO-160 6 + M3: <horse> [tackCsv] | "-" -- this joiner's own horse (bought, bonded, or cleared)
+                if (W221OwnHorse && W137Joiner && f.Length >= 1 && Wo137Text.IsNpc(f[0])) { Wo221SendHorseWord(f[0]); return; }   // WO-221 D.1 opt-in
                 M3OnLocalOwnHorseEvent(arg);
                 return;
             case "w160_loopstop":  // WO-160 5: <id> <why> -- a loop on an avatar was stopped by the mod: the T-pose pulse again

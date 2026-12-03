@@ -3,6 +3,7 @@
 // content belong to Warhorse Studios and PLAION. Unofficial, free, not affiliated with or endorsed by them.
 #include "crash_capture.h"
 #include "pipe_server.h"
+#include "wo222.h"
 #include "wo208.h"
 #include "wo216.h"
 #include "wo209.h"
@@ -48,6 +49,7 @@
 #include "instance.h"
 #include "wo206.h"
 #include "wo218_rules.h"
+#include "wo224.h"
 #include "log.h"
 
 #include <windows.h>
@@ -55,6 +57,8 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstring>
+#include <algorithm>
+#include <unordered_map>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -238,6 +242,31 @@ struct W218Stats {
 } g_w218;
 std::atomic<uint32_t> g_w218BatchesIn{0}, g_w218Malformed{0};
 
+// WO-221 F.1: what each kind of request costs the main thread -- per (type, op) of a batch's requests, 10 s windows. The batch's
+// budget lets one request run whatever it costs; this says which request that is.
+struct SubCost { unsigned n = 0; double sumUs = 0, maxUs = 0; };
+std::unordered_map<unsigned, SubCost> g_subCost;   // main thread
+void w221_note_sub(uint8_t type, uint8_t op, double us) {
+    SubCost& c = g_subCost[(static_cast<unsigned>(type) << 8) | op];
+    ++c.n; c.sumUs += us; if (us > c.maxUs) c.maxUs = us;
+}
+void w221_log_subs(double windowS) {
+    if (g_subCost.empty()) return;
+    std::vector<std::pair<unsigned, SubCost>> v(g_subCost.begin(), g_subCost.end());
+    std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.sumUs > b.second.sumUs; });
+    char buf[900];
+    int n = std::snprintf(buf, sizeof buf, "WO221-PIPECOST window_s=%.1f by time (type/op n mean_us max_us):", windowS);
+    for (size_t k = 0; k < v.size() && k < 8 && n > 0 && n < static_cast<int>(sizeof buf) - 60; ++k)
+        n += std::snprintf(buf + n, sizeof buf - n, " 0x%02X/%u n=%u %.0f %.0f;", v[k].first >> 8, v[k].first & 0xFF, v[k].second.n,
+                           v[k].second.sumUs / v[k].second.n, v[k].second.maxUs);
+    std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.maxUs > b.second.maxUs; });
+    if (n > 0 && n < static_cast<int>(sizeof buf) - 80) n += std::snprintf(buf + n, sizeof buf - n, " | the largest single ones:");
+    for (size_t k = 0; k < v.size() && k < 3 && n > 0 && n < static_cast<int>(sizeof buf) - 40; ++k)
+        n += std::snprintf(buf + n, sizeof buf - n, " 0x%02X/%u %.0f us;", v[k].first >> 8, v[k].first & 0xFF, v[k].second.maxUs);
+    logf("%s", buf);
+    g_subCost.clear();
+}
+
 void w218_maybe_log(double now) {
     W218Stats& s = g_w218;
     if (s.winStartUs == 0) s.winStartUs = now;
@@ -253,6 +282,7 @@ void w218_maybe_log(double now) {
          subFrames ? static_cast<double>(s.subs.total) / subFrames : 0.0, subMax, s.singles.total, sinFrames,
          sinFrames ? static_cast<double>(s.singles.total) / sinFrames : 0.0, sinMax, s.carries, s.drains,
          s.drains ? s.drainUsSum / s.drains : 0.0, s.drainUsMax, s.faulted, s.cut, s.notBatchable, g_w218Malformed.exchange(0), s.replyMax);
+    w221_log_subs((now - s.winStartUs) / 1e6);   // WO-221 F.1
     const unsigned long long keepSub = s.subs.frame, keepSin = s.singles.frame;
     s.subs.reset(); s.singles.reset();
     s.subs.frame = keepSub; s.singles.frame = keepSin;
@@ -330,7 +360,9 @@ void w218_drain() {
             if (!wo218rules::may_run(ran, spent)) { carry = true; break; }
             const wo218rules::Sub& sub = b->subs[b->next];
             bool faulted = false;
+            const double s0 = w218_now_us();
             const size_t n = w218_run_sub(sub.type, b->raw.data() + sub.off, sub.len, rb, sizeof rb, &faulted);
+            w221_note_sub(sub.type, sub.len ? b->raw[sub.off] : 0, w218_now_us() - s0);   // WO-221 F.1
             b->reply.add(wo218rules::reply_type(sub.type), rb, n);
             ++b->next;
             ++ran;
@@ -932,7 +964,10 @@ void serve(HANDLE h) {
                 rttr::SwingResult res = rttr::SwingResult::Ok;
                 const bool ran = run_sync_bounded<rttr::SwingResult>(
                     [entityId, spec](rttr::SwingResult& result) {
+                        if (kcdmp::wo208::pr11_in_duel(entityId)) { result = rttr::SwingResult::Ok; return; }   // PR11 30: its own brain swings and reacts
                         if (kcdmp::wo209::row_attack(entityId, spec.c_str())) { result = rttr::SwingResult::Ok; return; }   // WO-209 B: the copy's own attack
+                        // WO-224 A: a paired row of a copy in the engine's clinch with the local player -- the engine's paired move (his half too)
+                        if (kcdmp::wo224::clinch_row(entityId, spec.c_str()) == 1) { result = rttr::SwingResult::Ok; return; }
                         // WO-216 F.4 / G: the owner plays the host's row on its copy (never "owner-owns"): poses for a fight with a player,
                         // npc_fights for a fight among the host's NPCs; reaction rows keep WO-214's own path below
                         if (kcdmp::wo208::probe_owned(entityId) && !kcdmp::wo214rules::reaction_row(spec.c_str()) &&
@@ -946,7 +981,10 @@ void serve(HANDLE h) {
                             return;
                         }
                         if (kcdmp::wo208::probe_owned(entityId)) kcdmp::wo214::note_owned_reaction(kcdmp::wo214rules::death_row(spec.c_str()));
-                        result = rttr::ghost_swing(entityId, spec.c_str());
+                        // WO-222 B (react_show): the host's hit reaction plays over whatever the copy is doing -- at the priority the engine's
+                        // own hit reaction takes (over a swing's 5), as it interrupted the host NPC's swing; the twin queues it at 5 behind it
+                        const bool w222React = kcdmp::wo222::on(kcdmp::wo222::kBitReactShow) && kcdmp::wo214rules::reaction_row(spec.c_str());
+                        result = w222React ? rttr::ghost_swing_prio(entityId, spec.c_str(), kcdmp::wo222::kReactionPriority) : rttr::ghost_swing(entityId, spec.c_str());
                         if (result == rttr::SwingResult::Ok) kcdmp::wo187::note_move(entityId);   // WO-187 C2: the move's scope is watched
                     },
                     "GhostSwing", res);

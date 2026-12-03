@@ -17,12 +17,21 @@
                 <div class="modal-title" style="text-align: center;">ABOUT KINGDOM COME: TOGETHER</div>
 
                 <p style="text-align: center;">Version @Globals.Version (build @Globals.BuildId)</p>
+                <p style="text-align: center;">@Globals.Official.Text</p>
 
                 <p>
-                    <strong>Official repository:</strong>
+                    <strong>This build (Impatient Fork):</strong>
+                    <a href="javascript:void(0)" @onclick="OpenForkRepo">@ForkRepoUrl</a><br />
+                    An unofficial community fork with extra co-op QoL and per-player persistence
+                    changes on top of upstream. Bugs in this build belong to the fork, not upstream.
+                </p>
+
+                <p>
+                    <strong>Official upstream repository:</strong>
                     <a href="javascript:void(0)" @onclick="OpenRepo">@OfficialRepoUrl</a><br />
                     Other repositories may carry the same name (copies and forks of earlier
-                    versions). Only this one is the project, and only its builds are ours.
+                    versions). Only this one is the official project, and only its signed builds
+                    read "Official build".
                 </p>
 
                 <p>
@@ -59,6 +68,8 @@
 @code {
     // The one right value, like ReportBugModal's links: not a setting.
     public const string OfficialRepoUrl = "https://github.com/DeepFriedDepp/KingdomCome-Together";
+    public const string ForkRepoUrl = "https://github.com/mhruddick/KingdomCome-Together";
 
     private void OpenRepo() => UrlLauncher.Open(OfficialRepoUrl);
+    private void OpenForkRepo() => UrlLauncher.Open(ForkRepoUrl);
 }

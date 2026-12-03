@@ -3,6 +3,8 @@
 // content belong to Warhorse Studios and PLAION. Unofficial, free, not affiliated with or endorsed by them.
 // WO-121 Phases 5 and 6 -- see hits.h.
 #include "hits.h"
+#include "blow_ledger.h"
+#include "wo132.h"
 #include "wo208.h"
 #include "wo208_rules.h"
 #include "wo166.h"
@@ -305,6 +307,7 @@ void* hit_common(bool missile, HitFn orig, void* self, void* out, const uint8_t*
         // WO-132: an NPC's hit is watched the same way, so the owner gets the
         // hit's own damage -- never a bleed tick or any other drop between hits.
         const bool byNpc = !byPlayer && aeid != 0 && g_npcWatch.load(std::memory_order_relaxed);
+        if (!byPlayer && aeid) kcdmp::wo132::note_figure_fight(aeid);   // WO-222 D: its fight is with a figure (the flee read needs to know)
         if (byNpc) c_npcAvatarHits.fetch_add(1, std::memory_order_relaxed);
         float hp0 = 0, st0 = 0;
         const bool r0 = (byPlayer || byNpc) && rttr::soul_state(vsoul, "health", &hp0) && rttr::soul_state(vsoul, "stamina", &st0);
@@ -357,6 +360,7 @@ void* hit_common(bool missile, HitFn orig, void* self, void* out, const uint8_t*
             std::lock_guard<std::mutex> lock(g_qMutex);
             if (g_marks.size() < 128) g_marks.push_back({veid, 0});
         }
+        wo208::pr11_note_host_blow(veid);   // PR11 32: this player's blow takes a partner's duel NPC back (its aggro is his now)
         // WO-176 (B1a): the engine's own verdict on the host's real blow (the record it built: block +0x54, second +0x55, perfect +0x56,
         // broken +0x57) -- the baseline the joiner's real hits are compared with. Read only, never changes the blow.
         if (!missile) {
@@ -364,7 +368,9 @@ void* hit_common(bool missile, HitFn orig, void* self, void* out, const uint8_t*
             if (rd(data, 0x54, &v)) {
                 const uint8_t blk = v & 0xFF, second = (v >> 8) & 0xFF, pb = (v >> 16) & 0xFF, broken = (v >> 24) & 0xFF;
                 const int k = broken ? 4 : pb ? 3 : blk ? 2 : 1;
+                wo208::pr11_note_duel_verdict(veid, static_cast<uint8_t>(k));   // PR11 30 stage 2: this engine's verdict on a duel copy, for the host
                 static const char* const kNames[] = { "-", "hit", "blocked", "pb", "broken" };
+                kcdmp::blow_ledger::on_player_blow(veid, static_cast<uint8_t>(k));   // WO-222 A.0 (the host) / E (a joiner's touch)
                 const uint32_t n = c_hostBlows[k].fetch_add(1, std::memory_order_relaxed);
                 if (n < 400) logf("WO176-HOSTHIT victim=0x%X outcome=%s rec=[blk %u second %u pb %u broken %u] -- the host's own blow, the engine's verdict [n=%u]",
                                   veid, kNames[k], blk, second, pb, broken, n + 1);

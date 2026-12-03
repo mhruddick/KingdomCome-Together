@@ -53,6 +53,7 @@
 // EntityModule.dll / CombatModule.dll this session (docs/WO-44-findings.md).
 
 #include "combat_swing.h"
+#include "combat_actions.h"
 #include "anchors.h"
 #include "fault_guard.h"
 #include "hits.h"
@@ -803,7 +804,19 @@ const char* swing_result_name(SwingResult r) {
     return "unknown";
 }
 
-SwingResult ghost_swing(uint32_t entityId, const char* fragSpec) {
+// WO-222 B: the same at a given priority (a hit reaction plays over the body's own swing, as the host NPC's did); ghost_swing = 5
+SwingResult ghost_swing(uint32_t entityId, const char* fragSpec) { return ghost_swing_prio(entityId, fragSpec, 5); }
+// WO-222 B.1: each body's last queued row (main thread) -- asked 150 ms after a reaction row arrived whether the body plays it
+struct W222Queued { uint32_t frag = 0, prio = 0; double at = 0; };
+std::unordered_map<uint32_t, W222Queued> g_w222Queued;
+double ls_now() { LARGE_INTEGER q, f; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&f); return double(q.QuadPart) / double(f.QuadPart); }
+bool last_swing(uint32_t eid, uint32_t* frag, uint32_t* prio, double* ageS) {
+    auto it = g_w222Queued.find(eid);
+    if (it == g_w222Queued.end()) return false;
+    *frag = it->second.frag; *prio = it->second.prio; *ageS = ls_now() - it->second.at;
+    return true;
+}
+SwingResult ghost_swing_prio(uint32_t entityId, const char* fragSpec, uint32_t priority) {
     if (!fragSpec || !fragSpec[0] || std::strlen(fragSpec) > 191) {
         logf("SWING: rejected -- missing/oversized fragment spec");
         return SwingResult::BadSpec;
@@ -936,7 +949,7 @@ SwingResult ghost_swing(uint32_t entityId, const char* fragSpec) {
     }
     void* anim = nullptr;
     if (!call_anim_ctor(reinterpret_cast<AnimCtorFn>(ctorFn), mem, combatActor,
-                        /*priority*/ 5, static_cast<uint32_t>(out.fragmentID),
+                        /*priority*/ priority, static_cast<uint32_t>(out.fragmentID),
                         out.tagsB, &anim) || !anim) {
         logf("SWING: entity=%u -- C_CombatAnimAction ctor faulted/null", entityId);
         return SwingResult::CtorFailed;
@@ -953,6 +966,9 @@ SwingResult ghost_swing(uint32_t entityId, const char* fragSpec) {
         call_release(anim);   // still drop our ref; the object outlives the fault path
         return SwingResult::QueueFaulted;
     }
+    combatactions::track(entityId, actor, anim);   // WO-221 A: recorded, and ended before this body's combat part goes
+    if (g_w222Queued.size() > 512) g_w222Queued.clear();
+    g_w222Queued[entityId] = W222Queued{static_cast<uint32_t>(out.fragmentID), priority, ls_now()};   // WO-222 B.1
     uint32_t status = ~0u, refc = ~0u;
     read_u32(anim, 0x28, &status);
     read_u32(anim, 0x58, &refc);
@@ -1020,11 +1036,13 @@ SwingResult install_fragment(uint32_t entityId, uint32_t fragmentId, const uint8
         call_release(anim);
         return SwingResult::QueueFaulted;
     }
+    combatactions::track(entityId, actor, anim);   // WO-221 A: recorded, and ended before this body's combat part goes
     *outAction = anim;
     return SwingResult::Ok;
 }
 
-bool release_action(void* action) { return action && call_release(action); }
+// (WO-224 D: only while the block is still an action of ours -- a death may have freed it, and another action taken its place)
+bool release_action(void* action) { return action && combatactions::still_ours(action, "a reference given back") && call_release(action); }
 
 // WO-208 A.2 (rules 2 and 3): the game's own stop of an action -- Mannequin's IAction::Stop (CombatModule's copy, 1.5.5 +0x10AB10:
 // flags at +0x2C |= Stopping | BlendOut, then the same for each sub-action), after which the controller never installs the action and
@@ -1065,6 +1083,11 @@ bool stop_action(void* action) {
     return fault::guarded(site, [&] { reinterpret_cast<void (*)(void*)>(fn)(action); });
 }
 
+// WO-224 D: the stop of an action the mod queued itself and kept a pointer to (the table's records, the owner's own scopes and
+// base) -- only while the block is still that action. The general stop above is also used on the copy's own actions read fresh
+// from a scope (other classes); those are not asked.
+bool stop_ours(void* action, const char* who) { return action && combatactions::still_ours(action, who) && stop_action(action); }
+
 // --- WO-167 C3: "shown" means rendered (wo167_rules.h). ----------------------
 // A queued swing's action is kept (one reference of ours) and its status read each frame until it reads Installed / Exiting (the
 // copy's animation started), Finished without that, or wo167rules::kWatchS passes; then our reference is dropped through the action's
@@ -1088,6 +1111,7 @@ bool w_read_status(void* anim, uint32_t* out) {
 }
 
 bool w_release(void* anim) {
+    if (!combatactions::still_ours(anim, "the swing watch")) return true;   // WO-224 D: not ours any more -- the watch forgets it
     KCDMP_FAULT_CALL(site, "wo167::watch_release");
     return fault::guarded(site, [&] {
         auto* vtbl = *reinterpret_cast<void***>(anim);
@@ -1152,7 +1176,7 @@ void swing_keep_last(uint32_t eid, void* anim) {
     if (!anim || !kcdmp::wo202::on(kcdmp::wo202rules::kBitAnimShown)) return;
     InterlockedIncrement(reinterpret_cast<volatile LONG*>(reinterpret_cast<char*>(anim) + 0x58));
     LastSwing& l = g_lastSwing[eid];
-    if (l.anim && swing_owner_alive(eid)) call_release(l.anim);
+    if (l.anim && swing_owner_alive(eid)) release_action(l.anim);   // (WO-224 D: release_action asks first)
     l.anim = anim;
     l.at = w_now();
 }
@@ -1164,6 +1188,7 @@ void swing_lower_previous(uint32_t eid) {
     g_lastSwing.erase(it);
     if (!prev) return;
     if (!swing_owner_alive(eid)) { c_lowerSkipped.fetch_add(1); return; }
+    if (!combatactions::still_ours(prev, "the last swing")) { c_lowerSkipped.fetch_add(1); return; }   // WO-224 D
     uint32_t st = 0, pr = 0;
     const bool on = kcdmp::wo202::on(kcdmp::wo202rules::kBitAnimShown);
     if (read_u32(prev, kcdmp::wo202rules::kActStatusOff, &st) && read_u32(prev, kcdmp::wo202rules::kActPriorityOff, &pr) &&
@@ -1188,7 +1213,7 @@ void swing_watch_tick() {
         const double t = w_now();
         for (auto it = g_lastSwing.begin(); it != g_lastSwing.end();) {
             if (t - it->second.at > kcdmp::wo202rules::kLastSwingKeepS) {
-                if (it->second.anim && swing_owner_alive(it->first)) call_release(it->second.anim);
+                if (it->second.anim && swing_owner_alive(it->first)) release_action(it->second.anim);
                 it = g_lastSwing.erase(it);
             }
             else ++it;
