@@ -337,11 +337,12 @@ public partial class GameBridge
 
     private void Wo124OnGameplayStarted()
     {
+        bool alreadyInWorld = _where == GameWhere.World && !Wo136Holding;
         _where = GameWhere.World;
         Wo202NoteEvent("a load (Gameplay started)");   // WO-202 II.4
         Wo207OnGameplayStarted();                      // WO-207 D.2: the joiner's NPC triggers named again for this load
         W160WorldConfirmed();   // WO-160 2: a world just loaded in this game process
-        Wo136OnGameplayStarted();   // WO-136: the settle, then the held frames
+        Wo136OnGameplayStarted(alreadyInWorld);        // WO-136: settle after a real load; skip spurious re-hold on a late log echo
         Wo206LoadSettled();         // WO-206 E: the next load bumps the world epoch again
         Wo151OnGameplayStarted();   // WO-151 3.7: the weather applied memory goes; a joiner re-applies the host's
         Wo125HostOnGameplayStarted();

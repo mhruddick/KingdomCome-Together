@@ -7341,6 +7341,42 @@ public partial class GameBridge(ClientConfig config)
         await ExecLuaAsync($"if KCD2MP_NpcTraceDone then KCD2MP_NpcTraceDone({rows}, \"{EscapeLua(path)}\") end");
     }
 
+    private int _nativeZeroBoundStreak;
+
+    internal async Task ReconcileNativeHeartbeatForTestAsync(bool armed, bool nativeOn, int bound)
+    {
+        if (armed && nativeOn && bound == 0 && !_nativeBound.IsEmpty)
+        {
+            if (++_nativeZeroBoundStreak >= 2)
+            {
+                _nativeZeroBoundStreak = 0;
+                await ReconcileOrphanedNativeBindsAsync();
+            }
+        }
+        else
+        {
+            _nativeZeroBoundStreak = 0;
+        }
+    }
+
+    internal void MarkNativeBoundForTest(params string[] names)
+    {
+        foreach (var n in names) _nativeBound[n] = 1;
+    }
+
+    private async Task ReconcileOrphanedNativeBindsAsync()
+    {
+        var orphans = _nativeBound.Keys.ToList();
+        if (orphans.Count == 0) return;
+        Console.WriteLine($"MP-NPCWRITE reconcile: DLL reports bound=0 while agent/Lua tracked {orphans.Count} bound body/bodies -- telling Lua to re-bind");
+        foreach (var npc in orphans)
+        {
+            _nativeBound.TryRemove(npc, out _);
+            if (!NpcNamePattern.IsMatch(npc)) continue;
+            await ExecLuaAsync($"if KCD2MP_NpcNativeAck then KCD2MP_NpcNativeAck(\"{npc}\", 0, \"dll-reset\") end");
+        }
+    }
+
     /// <summary>
     /// WO-118: once a second, the writer's counters -> Lua. Lua only binds
     /// puppets while these keep arriving; three seconds without one and it
@@ -7358,6 +7394,7 @@ public partial class GameBridge(ClientConfig config)
             if (st is not { } s) return;
             await ExecLuaAsync(FormattableString.Invariant(
                 $"if KCD2MP_NpcNativeAlive then KCD2MP_NpcNativeAlive({(s.Armed ? 1 : 0)}, {(s.NativeOn ? 1 : 0)}, {s.Bound}, {s.Writing}) end"));
+            await ReconcileNativeHeartbeatForTestAsync(s.Armed, s.NativeOn, s.Bound);
             if ((++_nativeHeartbeats % 10) == 0)
                 Console.WriteLine(FormattableString.Invariant(
                     $"MP-NPCWRITE-STATUS armed={(s.Armed ? 1 : 0)} on={(s.NativeOn ? 1 : 0)} bound={s.Bound} writing={s.Writing} frames={s.FramesWritten} writes={s.Writes} drops={s.Drops} samples={s.Samples} feed_enqueued={Interlocked.Read(ref _nativeFeed.Enqueued)} feed_sent={Interlocked.Read(ref _nativeFeed.Sent)} feed_batches={Interlocked.Read(ref _nativeFeed.Batches)} feed_failed={Interlocked.Read(ref _nativeFeed.FailedBatches)} feed_coalesced={Interlocked.Read(ref _nativeFeed.Coalesced)} binds_ok={Interlocked.Read(ref _nativeBindsOk)} binds_refused={Interlocked.Read(ref _nativeBindsRefused)} dll_drops_seen={Interlocked.Read(ref _nativeDrops)} holds={Interlocked.Read(ref _nativeHolds)} lua_bound={_nativeBound.Count} lua_pushed={_npcLua.Pushed} lua_coalesced={_npcLua.Coalesced}"));

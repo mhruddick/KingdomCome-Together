@@ -53,6 +53,45 @@ public class PlaytestReloadAndSleepFixTests
     }
 
     [Fact]
+    public void Late_gameplay_started_while_already_in_world_does_not_rearm_w136_hold_or_bounce_roles()
+    {
+        var joinerOut = new MemoryStream();
+        var joinerTx = new RecordingTransport();
+        var joiner = new GameBridge(new ClientConfig());
+        joiner.Wo140ConfigureTestPeer(isHost: false, myId: 1, joinerOut, joinerTx);
+        joiner.Wo139PeerConnectForTest(0, "HostHenry");
+
+        Assert.Equal((byte)2, joiner.Wo216RoleForTest);
+        Assert.Equal((byte)2, joiner.Wo218RoleForTest);
+
+        // Late "Gameplay started" log echo arrives after fallback poll already transitioned to InWorld + released hold
+        joiner.Wo136OnGameplayStarted(alreadyInWorld: true);
+
+        Assert.Equal((byte)2, joiner.Wo216RoleForTest);
+        Assert.Equal((byte)2, joiner.Wo217RoleForTest);
+        Assert.Equal((byte)2, joiner.Wo218RoleForTest);
+    }
+
+    [Fact]
+    public async Task Native_heartbeat_reconciles_orphaned_binds_after_two_zero_bound_beats()
+    {
+        var joinerOut = new MemoryStream();
+        var joinerTx = new RecordingTransport();
+        var joiner = new GameBridge(new ClientConfig());
+        joiner.Wo140ConfigureTestPeer(isHost: false, myId: 1, joinerOut, joinerTx);
+        joiner.MarkNativeBoundForTest("kcd2mp_0", "tvez_man_4");
+
+        // First beat with bound=0 does not jump the gun (allows in-flight bind race)
+        await joiner.ReconcileNativeHeartbeatForTestAsync(armed: true, nativeOn: true, bound: 0);
+        Assert.DoesNotContain(joinerTx.Calls, c => c.Contains("KCD2MP_NpcNativeAck", StringComparison.Ordinal));
+
+        // Second consecutive beat with bound=0 reconciles every orphaned binding (including host ghost)
+        await joiner.ReconcileNativeHeartbeatForTestAsync(armed: true, nativeOn: true, bound: 0);
+        Assert.Contains(joinerTx.Calls, c => c.Contains("KCD2MP_NpcNativeAck(\"kcd2mp_0\", 0, \"dll-reset\")", StringComparison.Ordinal));
+        Assert.Contains(joinerTx.Calls, c => c.Contains("KCD2MP_NpcNativeAck(\"tvez_man_4\", 0, \"dll-reset\")", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task Sleep_prompt_quotes_vote_id_for_float32_lua_and_accepts_native_f11_f12_key_fallback_once()
     {
         Assert.True(Wo140Frame.TryParse(new byte[] { Wo140Frame.KindKey, 1 }, out var yesKey));

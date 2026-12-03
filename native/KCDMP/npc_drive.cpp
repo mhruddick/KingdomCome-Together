@@ -143,6 +143,7 @@ std::atomic<bool> g_senderClock{true};    // mp_npc_senderclock mirror
 std::atomic<bool> g_bindFar{true};        // WO-154 6.2: mp_bind_far -- a body with no physics yet, or seated on a cart, is bound
 std::atomic<uint32_t> c_bindNoPhys{0}, c_bindParented{0};
 std::atomic<bool> g_dropAll{false};
+std::atomic<bool> g_dropAllNotify{false};   // drop_all_for_load(): pipe is still open, so tell the agent/Lua via notify_drop
 std::atomic<double> g_anySampleAt{0.0};   // WO-215 A: the local clock of the last sample of any body (the link's pulse; link_stall)
 std::atomic<bool> g_holdAll{false};      // WO-138: the host is paused, hold every copy
 std::atomic<bool> g_snapFix{true};       // WO-166 C4: mp_snap_fix
@@ -1046,7 +1047,7 @@ void on_pipe_closed() {
     combatactions::end_all("the session ended (the agent's pipe closed)");   // WO-221 A: the copies are the game's own bodies again
 }
 void drop_all_for_load() {
-    g_dropAll = true; g_holdAll = false;
+    g_dropAllNotify = true; g_holdAll = false;
     combatactions::end_all("save load disarm (PostLoadReconstruction)");     // ADR 0005 + WO-221 A
 }
 
@@ -1292,13 +1293,17 @@ void tick() {
     }
     if (g_dropAll.exchange(false)) {
         for (auto it = g_bound.begin(); it != g_bound.end();) {
-            logf("MP-NPCWRITE npc=%s event=drop reason=pipe-closed writes=%llu", it->second.name.c_str(),
-                 static_cast<unsigned long long>(it->second.writes));
-            motion::body_released(it->second.key.c_str(), it->second.eid);
-            wo215::route_release(it->second.eid, "pipe closed");
-            g_playoutByEid.erase(it->second.eid);   // WO-213 E.1
-            it = g_bound.erase(it);
+            auto cur = it++;
+            drop(cur, kPipeClosed, false);
         }
+        g_statBound.store(0);
+    }
+    if (g_dropAllNotify.exchange(false)) {
+        for (auto it = g_bound.begin(); it != g_bound.end();) {
+            auto cur = it++;
+            drop(cur, kUnbound, true);
+        }
+        g_statBound.store(0);
     }
     if (!g_nativeOn.load(std::memory_order_relaxed) && !g_bound.empty()) {
         for (auto it = g_bound.begin(); it != g_bound.end();) {

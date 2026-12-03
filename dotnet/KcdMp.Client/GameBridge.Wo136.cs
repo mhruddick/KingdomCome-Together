@@ -173,9 +173,15 @@ public partial class GameBridge
         await ExecLuaAsync($"if KCD2MP_W136Hold then KCD2MP_W136Hold(true, 240, \"agent-{why}\") end");
     }
 
-    /// <summary>"Gameplay started": the settle starts; the hold ends W136Settle later.</summary>
-    private void Wo136OnGameplayStarted()
+    /// <summary>"Gameplay started": the settle starts; the hold ends W136Settle later. Skipped when already in-world with hold released (late log echo).</summary>
+    internal void Wo136OnGameplayStarted(bool alreadyInWorld = false)
     {
+        if (alreadyInWorld)
+        {
+            Console.WriteLine("MP-W136 Gameplay started arrived late (already in-world and hold released) -- skipping settle re-hold so native roles/binds stay intact");
+            _ = Wo136TellModAsync(force: true);
+            return;
+        }
         _w136SettleUntilUtc = DateTime.UtcNow + W136Settle;
         _w136LuaReleased = false;
         Console.WriteLine(FormattableString.Invariant($"MP-W136 Gameplay started: NPCs wait {W136Settle.TotalSeconds:F0} s more (settle), then the held frames are replayed"));

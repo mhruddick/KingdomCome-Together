@@ -3057,11 +3057,12 @@ function KCD2MP_NpcNativeAck(name, ok, reason)
         local was = p.nativeOwned
         p.nativeOwned, p.nativeSent = false, nil
         p.nativeRefused = tostring(reason or "?")
-        p.nativeRetryAt = os.clock() + TUNE.NPC_NATIVE_RETRY_S
+        local retryS = (p.nativeRefused == "unbound" or p.nativeRefused == "dll-reset") and 1.0 or TUNE.NPC_NATIVE_RETRY_S
+        p.nativeRetryAt = os.clock() + retryS
         -- Lua writes the body again from this tick: no stale detector baseline.
         p.lastWroteX, p.lastWroteY, p.lastWroteZ = nil, nil, nil
         mp_log(string.format("MP-NPCWRITE npc=%s native=%s reason=%s -- Lua writes it (retry in %.0fs)",
-            tostring(name), was and "dropped" or "refused", tostring(reason), TUNE.NPC_NATIVE_RETRY_S))
+            tostring(name), was and "dropped" or "refused", tostring(reason), retryS))
         -- WO-131 2b: a ragdolled copy the host has standing: stand it up, retry soon.
         if tostring(reason) == "not-living" and KCD2MP_W131StandUpIfDown and KCD2MP_W131StandUpIfDown(name, "not-living") then
             p.nativeRetryAt = os.clock() + 2.0
