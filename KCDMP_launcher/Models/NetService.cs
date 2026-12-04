@@ -342,6 +342,38 @@ namespace KCDMP_launcher.Services
         }
 
         /// <summary>
+        /// M5 Phase B: asks the pre-warmed host agent to verify and stream the selected save to any
+        /// waiting joiner before wh_sys_LoadGame starts on the host. Never throws; returns null on IPC error.
+        /// </summary>
+        public async Task<CoLaunchReplyData?> PostCoLaunchAsync(int port, int playline, string saveName, TimeSpan? timeout = null)
+        {
+            try
+            {
+                using var cts = new CancellationTokenSource(timeout ?? TimeSpan.FromSeconds(18));
+                using var r = await _httpClient.PostAsync(
+                    $"http://localhost:{port}/co-launch?pl={playline}&name={Uri.EscapeDataString(saveName)}", null, cts.Token);
+                if (!r.IsSuccessStatusCode) return null;
+                return await r.Content.ReadFromJsonAsync<CoLaunchReplyData>(cancellationToken: cts.Token);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>M5 Phase B: cancels an active co-launch if host wh_sys_LoadGame could not be sent.</summary>
+        public async Task PostCoLaunchAbortAsync(int port, uint joinId, string reason)
+        {
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                using var _ = await _httpClient.PostAsync(
+                    $"http://localhost:{port}/co-launch-abort?id={joinId}&reason={Uri.EscapeDataString(reason)}", null, cts.Token);
+            }
+            catch { }
+        }
+
+        /// <summary>
         /// An IPv6 literal has to be bracketed in a URL, or the colons in the
         /// address are read as the port separator and the request throws.
         /// </summary>

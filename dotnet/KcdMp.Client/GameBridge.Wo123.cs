@@ -74,6 +74,12 @@ public partial class GameBridge
         public long LastJoinerMsgMs = Environment.TickCount64;   // WO-204 IV.1: the joiner's last message of this join (progress, ack, ready)
         public volatile int SentPct;       // WO-154 4.1: the transfer's acknowledged share, for the hold's panel
         public TaskCompletionSource<(string Kind, string Arg)>? LuaReply;
+        // M5 Phase B: parallel co-launch state
+        public bool CoLaunch;
+        public volatile bool HostLoading;
+        public readonly TaskCompletionSource<bool> HostLoadStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource<bool> HostGameplayStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource<bool> HostLoadFailed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public void Cancel(string reason) { CancelReason ??= reason; try { Cts.Cancel(); } catch (ObjectDisposedException) { } }
     }
 
@@ -110,11 +116,13 @@ public partial class GameBridge
 
     private void Wo123OnConnect(Stream stream, CancellationToken ct)
     {
+        CoLaunchOnConnect();
         _ = ExecLuaAsync("if KCD2MP_Wo123CfgEmit then KCD2MP_Wo123CfgEmit() end");
     }
 
     private async Task Wo123OnDisconnectAsync()
     {
+        CoLaunchOnDisconnect();
         _hostJoin?.Cancel("relay-lost");
         if (_joinRx is { } rx)
         {
@@ -138,6 +146,7 @@ public partial class GameBridge
     {
         _wo123GameplayStartedUtc = DateTime.UtcNow;
         _wo123LoadStartedUtc = DateTime.MinValue;
+        CoLaunchHostOnGameplayStarted();   // M5 Phase B: wake co-launch barrier before reload check
         // A load on the host rewinds the world under a join: the save being sent
         // is no longer the world. Resume and tell the joiner.
         if (_hostJoin is { PausedUtc: not null } j) j.Cancel("host-reload");
@@ -156,6 +165,7 @@ public partial class GameBridge
     private void Wo123OnLoadStarted()
     {
         _wo123LoadStartedUtc = DateTime.UtcNow;
+        CoLaunchHostOnLoadAccepted();   // M5 Phase B: host load is underway
         Wo203CamOnLoad();   // WO-203B: a load ends listening (the view first) and this player's own conversation
         if (_hostJoin is { PausedUtc: not null } j)
         {
@@ -177,6 +187,7 @@ public partial class GameBridge
     /// <summary>A peer left the relay (0x06).</summary>
     private async Task Wo123OnPeerGoneAsync(byte ghostId)
     {
+        CoLaunchOnPeerGone(ghostId);
         if (_hostJoin is { } j && j.Joiner == ghostId) j.Cancel("joiner-gone");
         if (_joinRx is { } rx && rx.Host == ghostId)
         {
@@ -237,6 +248,12 @@ public partial class GameBridge
         switch (type)
         {
             case Protocol.JoinRequestDown:
+                // M5 Phase B: joinId == 0 with CoLaunchReady flag is a waiting-at-menu readiness beacon, not a join request.
+                if (joinId == 0 && body.Length >= 1 && (body[0] & Protocol.JoinRequestFlagCoLaunchReady) != 0)
+                {
+                    CoLaunchHostOnReadyBeacon(src);
+                    return;
+                }
                 await OnJoinRequestAsync(src, joinId);
                 return;
             case Protocol.WorldAckDown:
@@ -755,6 +772,8 @@ public partial class GameBridge
         if (state == Protocol.JoinStateSession) { Wo124OnSessionMode(src, reason, joinId, arg); return; }   // WO-124: the host's session mode (WO-125: + its world)
         if (state == Protocol.JoinStateReloading) { Wo125OnHostReloading(); return; }                   // WO-125: the host started a load
         if (state == Protocol.JoinStateHostKey) { Wo157OnHostKey(joinId); return; }                       // WO-157: the host's install key
+        if (state == Protocol.JoinStateCoLaunchOffer) { CoLaunchOnOfferStatus(src, joinId); return; }     // M5 Phase B: unsolicited co-launch offer
+        if (state == Protocol.JoinStateHostLoaded) { CoLaunchOnHostLoadedStatus(src, joinId); return; }   // M5 Phase B: host reached Gameplay started
         if (!Wo206JoinerStatusAdmitted(joinId, state)) return;   // WO-206 E: a status of an attempt not live here never reaches the UI
         string st = Protocol.JoinStateName(state), rs = Protocol.JoinReasonName(reason);
         Console.WriteLine($"MP-JOIN joiner: host status join=0x{joinId:x8} state={st} reason={rs} arg={arg}");

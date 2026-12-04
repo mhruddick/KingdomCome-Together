@@ -1143,7 +1143,9 @@ public partial class GameBridge(ClientConfig config)
             {
                 Console.WriteLine("[shutdown] Launcher requested graceful exit.");
                 try { runCts.Cancel(); } catch { }
-            });
+            },
+            CoLaunchHostPrepareAsync,
+            CoLaunchHostAbortFromLauncher);
         _versionIpcServer.Start();
         AgentConnectionStatus.Set("waiting-for-game", string.IsNullOrWhiteSpace(config.SteamCode) ? "direct" : "steam", "Waiting for the game...");
         // WO-202 I.1: the game process watch -- a game that ends without its quit line gets the agent's part of its crash report

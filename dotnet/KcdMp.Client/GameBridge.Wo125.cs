@@ -228,10 +228,10 @@ public partial class GameBridge
             var m = Regex.Match(display, @"^playline([0-4])/([A-Za-z0-9_]+\.whs)$", RegexOptions.IgnoreCase);
             if (m.Success) Wo125HostIdentify(Path.Combine(saves, $"playline{m.Groups[1].Value}", m.Groups[2].Value), loaded: true, "loaded");
         }
-        // M5 Phase A: on a pre-warmed host's first load from the main menu (_modeEverShared is false),
-        // identify the save above so the seed/stores are ready at Gameplay started, without sending a
-        // mid-session "host is reloading" notice to waiting joiners.
-        if (!_modeEverShared) return;
+        // M5 Phase A/B: on a pre-warmed host's first load from the main menu (_modeEverShared is false)
+        // or during an active parallel co-launch load, identify the save above without sending a
+        // mid-session "host is reloading" notice to waiting/co-launching joiners.
+        if (!_modeEverShared || (_hostJoin is { CoLaunch: true, HostLoading: true })) return;
         _hostLoadAnnounced = true;
         Wo201HostLoadStart();   // WO-201 B15
         var peers = LivePartners();   // WO-144: the relay's connections, never a stale name
@@ -403,6 +403,7 @@ public partial class GameBridge
         _chooseAsked = false;
         Console.WriteLine($"MP-HENRY joiner: first join to world {_peerTag ?? "?"}: the player chose '{(c == "bring" ? "Bring my character" : "Start fresh")}' (launcher)");
         _autoNextUtc = DateTime.UtcNow;
+        CoLaunchNudgeBeacon();
     }
 
     /// <summary>mp_join_henry typed at the console: the same answer as the launcher's (auto = bring the newest own save).</summary>

@@ -55,6 +55,9 @@ public static partial class Protocol
     /// <summary>Target id meaning "whoever holds damage authority" (the host).</summary>
     public const byte JoinTargetHost = 0xFF;
 
+    /// <summary>M5 Phase B: JoinRequestUp flags bit -- joiner is at the main menu ready to accept a parallel co-launch WorldOffer.</summary>
+    public const byte JoinRequestFlagCoLaunchReady = 0x01;
+
     public const int JoinHeaderLen = 1 + 4;                 // [target][joinId]
     public const int WorldChunkMaxData = 32 * 1024;
     public const int WorldWindowBytes = 256 * 1024;
@@ -142,7 +145,9 @@ public static partial class Protocol
                       JoinAbortNoOwnSave = 12, JoinAbortSpliceFailed = 13, JoinAbortLoadFailed = 14,
                       JoinAbortHenryMismatch = 15, JoinAbortLockFailed = 16, JoinAbortPlaceFailed = 17,
                       // WO-125: continuity (docs/WO-125-findings.md)
-                      JoinAbortWorldChanged = 18, JoinAbortNotHenry = 19, JoinAbortNoHenrySource = 20;
+                      JoinAbortWorldChanged = 18, JoinAbortNotHenry = 19, JoinAbortNoHenrySource = 20,
+                      // M5 Phase B: parallel co-launch host load failed
+                      JoinAbortHostLoadFailed = 21;
 
     public static string JoinAbortName(byte r) => r switch
     {
@@ -153,6 +158,7 @@ public static partial class Protocol
         JoinAbortNoOwnSave => "no-own-save", JoinAbortSpliceFailed => "splice-failed", JoinAbortLoadFailed => "load-failed",
         JoinAbortHenryMismatch => "henry-mismatch", JoinAbortLockFailed => "lock-failed", JoinAbortPlaceFailed => "place-failed",
         JoinAbortWorldChanged => "world-changed", JoinAbortNotHenry => "not-henry", JoinAbortNoHenrySource => "no-henry-source",
+        JoinAbortHostLoadFailed => "host-load-failed",
         _ => $"unknown-{r}",
     };
 
@@ -168,7 +174,13 @@ public static partial class Protocol
                       // WO-157: the host's install key (joinId slot, to every peer, beside each state 8). Two hosts
                       // of the same start save have the same playthrough seed; the key keeps their worlds apart on a
                       // joiner (HenryStore). A joiner without WO-157 logs it as an unknown state and ignores it.
-                      JoinStateHostKey = 10;
+                      JoinStateHostKey = 10,
+                      // M5 Phase B: parallel co-launch -- host announces an unsolicited WorldOffer for joinId before
+                      // both machines start loading the save simultaneously.
+                      JoinStateCoLaunchOffer = 11,
+                      // M5 Phase B: host reached Gameplay started during a parallel co-launch; a joiner who finished
+                      // loading first may now complete post-load placement and send JoinerReady.
+                      JoinStateHostLoaded = 12;
 
     // WO-125: the "session" status (state 8) carries the host world's identity in the joinId
     // slot (unused for state 8 since WO-124, which always sent 0): the playthrough seed (save
@@ -179,7 +191,8 @@ public static partial class Protocol
     {
         JoinStateDeferred => "deferred", JoinStatePaused => "paused", JoinStateSaving => "saving", JoinStateSending => "sending",
         JoinStateWaitingReady => "waiting-ready", JoinStateResumed => "resumed", JoinStateRefused => "refused",
-        JoinStateSession => "session", JoinStateReloading => "reloading", JoinStateHostKey => "host-key", _ => $"unknown-{s}",
+        JoinStateSession => "session", JoinStateReloading => "reloading", JoinStateHostKey => "host-key",
+        JoinStateCoLaunchOffer => "co-launch-offer", JoinStateHostLoaded => "host-loaded", _ => $"unknown-{s}",
     };
 
     /// <summary>Why a host defers (JoinStateDeferred) or refuses (JoinStateRefused). APPEND-ONLY.</summary>
@@ -196,6 +209,8 @@ public static partial class Protocol
         "host-key",
         // WO-159: the host watches the prologue's cutscenes (arg = minutes left)
         "prologue",
+        // M5 Phase B: parallel co-launch
+        "co-launch", "host-load-failed",
     };
 
     public static byte JoinReasonId(string name)

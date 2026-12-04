@@ -23,7 +23,9 @@ namespace KcdMp.Client;
 /// GET /version-status -> { "myReleaseVersion": "0.9.5", "peers": [{"ghostId":1,"releaseVersion":"0.9.4"}] }
 /// </summary>
 public sealed class VersionIpcServer(Func<KeyValuePair<byte, string>[]> getPeers, int port, Func<string>? getJoinStatus = null, Action<string>? onJoinChoice = null,
-    Func<string>? getConnectionStatus = null, Action? onShutdown = null)
+    Func<string>? getConnectionStatus = null, Action? onShutdown = null,
+    Func<int, string, Task<(bool CoLaunch, uint JoinId, string Reason)>>? onCoLaunch = null,
+    Action<uint, string>? onCoLaunchAbort = null)
 {
     private readonly HttpListener _listener = new();
     private CancellationTokenSource? _cts;
@@ -164,6 +166,59 @@ public sealed class VersionIpcServer(Func<KeyValuePair<byte, string>[]> getPeers
                 if (ok) onJoinChoice(c);
                 var bytes = Encoding.UTF8.GetBytes(ok ? "{\"Ok\":true}" : "{\"Ok\":false}");
                 res.StatusCode = ok ? 200 : 400;
+                res.ContentType = "application/json";
+                res.ContentLength64 = bytes.Length;
+                await res.OutputStream.WriteAsync(bytes);
+                res.Close();
+                return;
+            }
+
+            if ((req.HttpMethod == "POST" || req.HttpMethod == "GET") && req.Url?.AbsolutePath == "/co-launch" && onCoLaunch is not null)
+            {
+                var remote = req.RemoteEndPoint?.Address;
+                if (remote is null || !IPAddress.IsLoopback(remote))
+                {
+                    res.StatusCode = 403;
+                    res.Close();
+                    return;
+                }
+                bool plOk = int.TryParse(req.QueryString["pl"], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int pl);
+                string saveName = req.QueryString["name"] ?? "";
+                if (!plOk || !CoLaunchRules.IsValidSaveTarget(pl, saveName))
+                {
+                    var bad = Encoding.UTF8.GetBytes("{\"CoLaunch\":false,\"JoinId\":0,\"Reason\":\"invalid-save\"}");
+                    res.StatusCode = 400;
+                    res.ContentType = "application/json";
+                    res.ContentLength64 = bad.Length;
+                    await res.OutputStream.WriteAsync(bad);
+                    res.Close();
+                    return;
+                }
+                var (coLaunch, joinId, reason) = await onCoLaunch(pl, saveName);
+                var body = $"{{\"CoLaunch\":{(coLaunch ? "true" : "false")},\"JoinId\":{joinId},\"Reason\":\"{JsonEscape(reason)}\"}}";
+                var bytes = Encoding.UTF8.GetBytes(body);
+                res.StatusCode = 200;
+                res.ContentType = "application/json";
+                res.ContentLength64 = bytes.Length;
+                await res.OutputStream.WriteAsync(bytes);
+                res.Close();
+                return;
+            }
+
+            if ((req.HttpMethod == "POST" || req.HttpMethod == "GET") && req.Url?.AbsolutePath == "/co-launch-abort" && onCoLaunchAbort is not null)
+            {
+                var remote = req.RemoteEndPoint?.Address;
+                if (remote is null || !IPAddress.IsLoopback(remote))
+                {
+                    res.StatusCode = 403;
+                    res.Close();
+                    return;
+                }
+                uint.TryParse(req.QueryString["id"], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out uint jid);
+                string why = req.QueryString["reason"] ?? "host-load-failed";
+                onCoLaunchAbort(jid, why);
+                var bytes = Encoding.UTF8.GetBytes("{\"Ok\":true}");
+                res.StatusCode = 200;
                 res.ContentType = "application/json";
                 res.ContentLength64 = bytes.Length;
                 await res.OutputStream.WriteAsync(bytes);

@@ -239,6 +239,10 @@ public sealed class ClientConfig
     [JsonIgnore]
     public ClientRole ExplicitRole { get; set; } = ClientRole.Auto;
 
+    /// <summary>M5 Phase B: parallel co-launch (default ON; disabled via --no-colaunch or KCDMP_TEST_COLAUNCH_OFF=1).</summary>
+    [JsonIgnore]
+    public bool CoLaunchEnabled { get; set; } = true;
+
     /// <summary>
     /// WO-127: the host's Steam join code (launcher: Join, "Through Steam").
     /// When set, the agent reaches the relay over Steam P2P instead of
@@ -431,6 +435,12 @@ public sealed class ClientConfig
                         else if (value.Equals("joiner", StringComparison.OrdinalIgnoreCase)) { ExplicitRole = ClientRole.Joiner; IsHosting = false; }
                         else Console.WriteLine($"[config] --role '{value}' is unknown (expected host|joiner), keeping {ExplicitRole}");
                         i++;
+                        break;
+                    case "--colaunch":        // M5 Phase B
+                        CoLaunchEnabled = true;
+                        break;
+                    case "--no-colaunch":     // M5 Phase B
+                        CoLaunchEnabled = false;
                         break;
                     case "--steam" when value is not null:   // WO-127
                         SteamCode = value;

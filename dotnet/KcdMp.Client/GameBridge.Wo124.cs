@@ -89,6 +89,10 @@ public partial class GameBridge
         public HenryStore.SnapshotCapture? HenryCapture;
         public byte[]? OfferMd5;
         public TaskCompletionSource<bool>? LoadStarted, GameplayStarted, LoadFailed;
+        // M5 Phase B: parallel co-launch barrier
+        public bool CoLaunch;
+        public readonly TaskCompletionSource<bool> HostLoadedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource<string> HostAbortedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     private JoinerJoin? _jj;
@@ -286,7 +290,7 @@ public partial class GameBridge
         W160WorldGone();
         Wo136OnLoadSeen("accepted");   // WO-136
         if (_combatRoleApplied && _isDamageAuthority) Wo206HostWorldLoad("Loading saved game");   // WO-206 E: a new world epoch, before anything is told
-        if (_combatRoleApplied && _isDamageAuthority) { Wo125HostOnLoadAccepted(display); return; }   // WO-125: the host's world changes
+        if (_combatRoleApplied && _isDamageAuthority) { CoLaunchHostOnLoadAccepted(); Wo125HostOnLoadAccepted(display); return; }   // WO-125: the host's world changes
         if (_jj is { LoadStarted: { } t } j && display.Equals($"playline{j.Playline}/{j.Name}.whs", StringComparison.OrdinalIgnoreCase))
         {
             if (j.LoadStartUtc == default) j.LoadStartUtc = DateTime.UtcNow;
@@ -312,6 +316,7 @@ public partial class GameBridge
         W160WorldGone();
         _leaveInProgress = false;
         Wo206LoadSettled();   // WO-206 E: that load is over (failed); the next one bumps again
+        CoLaunchHostOnLoadFailedToMenu();   // M5 Phase B: abort active co-launch if host save failed to load
         Console.WriteLine("MP-JOIN joiner: the engine reports a failed load and is back at the MAIN MENU");
         if (_jj is { LoadFailed: { } f }) f.TrySetResult(true);
         if (_joinedWorld) { SetJoinedWorld(false); _ = Wo122SetLockAsync(false, "load-failed"); }
@@ -380,6 +385,7 @@ public partial class GameBridge
         {
             if (config.ExplicitRole == ClientConfig.ClientRole.Joiner && _where == GameWhere.Menu && _joinUiState == "idle")
                 SetJoinUi("waiting", "Waiting for your host...");
+            await CoLaunchJoinerTickAsync();   // M5 Phase B: advertise main-menu readiness to pre-warmed host
             return;
         }
         if (!_hostSharedWorld) return;
@@ -506,7 +512,10 @@ public partial class GameBridge
     private Task Wo124OnWorldReceivedAsync(uint joinId, byte host, string stagedPath, uint seq)
     {
         if (!JoinerSharedEffective) return Task.CompletedTask;
-        var j = new JoinerJoin { JoinId = joinId, Host = host, WorldSavedSeq = seq, InWorld = _where == GameWhere.World, OfferMd5 = _joinReceivedMd5 };
+        bool isCoLaunch = _coLaunchIncomingId == joinId;
+        if (isCoLaunch) _coLaunchIncomingId = 0;
+        var j = new JoinerJoin { JoinId = joinId, Host = host, WorldSavedSeq = seq, InWorld = _where == GameWhere.World, OfferMd5 = _joinReceivedMd5, CoLaunch = isCoLaunch };
+        if (isCoLaunch && _coLaunchHostLoadedId == joinId) j.HostLoadedTcs.TrySetResult(true);
         _jj = j;
         // Never awaited by the frame loop: observed, awaiting it held every relay
         // frame (the host's positions, its aborts) for the whole ~50 s load.
@@ -685,6 +694,11 @@ public partial class GameBridge
             }
             Console.WriteLine(FormattableString.Invariant(
                 $"MP-JOIN joiner: join 0x{j.JoinId:x8} loaded: command -> accepted {(j.LoadStartUtc - j.LoadCmdUtc).TotalSeconds:F1} s, -> file read (LoadGame) {(j.LoadGameUtc == default ? double.NaN : (j.LoadGameUtc - j.LoadCmdUtc).TotalSeconds):F1} s, -> Gameplay started {(j.GameplayUtc - j.LoadCmdUtc).TotalSeconds:F1} s (received -> in world {(j.GameplayUtc - t0).TotalSeconds:F1} s)"));
+            if (j.Phase == "orphaned")
+            {
+                Console.WriteLine($"MP-JOIN joiner: join 0x{j.JoinId:x8} was aborted while loading -- skipping PostLoad (host-abort handler leaves cleanly)");
+                return;
+            }
             j.Phase = "post-load";
             _joinedSource = choice.Save;
             SetJoinedWorld(true);   // the saves watch runs: a save that still lands here is a leak (QuickSave passes the lock)
@@ -787,6 +801,10 @@ public partial class GameBridge
             await LeaveAfterFailedJoinAsync(j, Protocol.JoinAbortHenryMismatch, "henry-mismatch", HenryAbortText(hWhy));
             return;
         }
+
+        // M5 Phase B: if joiner finished parallel co-launch loading before the host, wait for JoinStateHostLoaded
+        // before placing beside host and sending JoinerReady.
+        if (j.CoLaunch && !await CoLaunchJoinerWaitForHostAsync(j)) return;
 
         // 4. beside the host, on the ground
         if (_ghostLastPos.TryGetValue(j.Host, out var hp) && (DateTime.UtcNow - hp.AtUtc).TotalSeconds < 10)
@@ -1105,9 +1123,13 @@ public partial class GameBridge
             case "preparing":
                 await AbortJoinerJoinAsync(j, 0, reason, $"Your host stopped the join ({reason}).", sendAbort: false);
                 break;
+            case "post-load":
+                if (j.CoLaunch) j.HostAbortedTcs.TrySetResult(reason);
+                break;
             case "loading":
                 // The world arriving is no longer the host's: leave it once it is up.
                 j.Phase = "orphaned";
+                if (j.CoLaunch) j.HostAbortedTcs.TrySetResult(reason);
                 _joinedSource ??= j.Source;
                 _ = Task.Run(async () =>
                 {

@@ -32,6 +32,14 @@ namespace KCDMP_launcher.Models
         public bool CanFresh { get; set; }
     }
 
+    // M5 Phase B: mirrors VersionIpcServer /co-launch reply (dotnet/KcdMp.Client/VersionIpcServer.cs).
+    public class CoLaunchReplyData
+    {
+        public bool CoLaunch { get; set; }
+        public uint JoinId { get; set; }
+        public string Reason { get; set; } = "";
+    }
+
     /// <summary>
     /// WO-129: what the launcher shows about its session agent, from the two
     /// endpoints the agent publishes for its whole life (/connection-status,

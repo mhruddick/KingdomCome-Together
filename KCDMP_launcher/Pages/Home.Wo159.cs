@@ -200,7 +200,7 @@ namespace KCDMP_launcher.Pages
                                     break;
                                 }
                                 Log.Information("MP-W159 new adventure: {Style}, a new world {Tag}; prologue {How}", c.Style, sw.SeedTag, c.Watch ? "watched" : "skipped");
-                                loadIssued = await Wo159LoadAsync(console, st.Pl, st.Name, true);
+                                loadIssued = await Wo159LoadAsync(console, st.Pl, st.Name, true, watchPrologue: c.Watch);
                                 menuLoad |= loadIssued;
                                 recapPending = loadIssued && c.Watch;
                                 break;
@@ -352,15 +352,26 @@ namespace KCDMP_launcher.Pages
             }
         }
 
-        /// <summary>The menu's load: the menu's video stopped first (WO-154's freeze), then the WO-124 load.</summary>
-        private async Task<bool> Wo159LoadAsync(GameConsole console, int pl, string name, bool newAdventure)
+        /// <summary>The menu's load: the menu's video stopped first (WO-154's freeze), then the WO-124 load (M5 Phase B: overlapping parallel co-launch save transfer during the 1.5 s video-stop settle).</summary>
+        private async Task<bool> Wo159LoadAsync(GameConsole console, int pl, string name, bool newAdventure, bool watchPrologue = false)
         {
             if (!MenuTakeoverRule.IsSaveName(name) || pl is < 0 or > 4) return false;
             await console.LuaAsync("if KCD2MP_W159Disarm then KCD2MP_W159Disarm(\"load\") end");
             await console.CommandAsync("wh_ui_StopMovie");
-            await Task.Delay(W159StopVideoSettleMs);
+            var settleTask = Task.Delay(W159StopVideoSettleMs);
+            CoLaunchReplyData? coLaunch = null;
+            if (!watchPrologue && launchStage == LaunchStage.Connected)
+            {
+                coLaunch = await NetService.PostCoLaunchAsync(settings.VersionIpcPort, pl, name);
+                if (coLaunch is not null)
+                    Log.Information("MP-W159 co-launch playline{Pl}/{Name}: active={Active} joinId=0x{JoinId:x8} reason={Reason}",
+                        pl, name, coLaunch.CoLaunch ? 1 : 0, coLaunch.JoinId, coLaunch.Reason);
+            }
+            await settleTask;
             bool ok = await console.LuaAsync(MenuTakeoverRule.LoadCall(pl, name));
             Log.Information("MP-W159 {What}: wh_sys_LoadGame {Pl} {Name} -> {Ok}", newAdventure ? "new adventure" : "load", pl, name, ok ? "sent" : "NOT sent");
+            if (!ok && coLaunch is { CoLaunch: true })
+                await NetService.PostCoLaunchAbortAsync(settings.VersionIpcPort, coLaunch.JoinId, "host-load-failed");
             if (ok && newAdventure && w159Saves?.Staged is { } st)
             {
                 // a normal save from now on: never taken back, even before its first save

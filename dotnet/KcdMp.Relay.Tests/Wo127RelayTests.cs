@@ -262,4 +262,57 @@ public class Wo127RelayTests : IClassFixture<RelayFixture>
         Assert.Null(Clients.DamageAuthority);
         Assert.False(Clients.HasHostConnected());
     }
+
+    private static (bool Ok, byte Src, uint JoinId, byte[] Body) SplitJoin(byte[] payload)
+    {
+        bool ok = Protocol.TrySplitJoinDown(payload, out byte src, out _, out uint jid, out var span);
+        return (ok, src, jid, ok ? span.ToArray() : []);
+    }
+
+    [Fact]
+    public async Task Parallel_colaunch_wire_sequence_routes_beacon_offer_barrier_and_abort()
+    {
+        await WaitNoClientsAsync();
+        await using var joiner = await SteamShapedPeer.ConnectAsync(_relay.Services, "cl-joiner");
+        await joiner.SendRawAsync(Protocol.BuildLinkHelloUp(Protocol.LinkCapsAll, Protocol.LinkFlagRoleJoiner));
+        Assert.True(await RoleBecomesAsync(t => joiner.ReadUntilAsync(Protocol.CombatRole, t), false));
+
+        await using var host = await Peer.ConnectAsync(_relay.TcpPort, "cl-host");
+        await host.SendRawAsync(Protocol.BuildLinkHelloUp(Protocol.LinkCapsAll, Protocol.LinkFlagRoleHost));
+        Assert.True(await RoleBecomesAsync(t => host.ReadUntilAsync(Protocol.CombatRole, t), true));
+
+        // 1. Joiner sends menu-ready beacon (joinId=0, JoinRequestFlagCoLaunchReady) -> host receives it
+        await joiner.SendRawAsync(WorldReceiver.BuildRequest(0, Protocol.JoinRequestFlagCoLaunchReady));
+        var req = SplitJoin(await host.ReadUntilAsync(Protocol.JoinRequestDown, Wait));
+        Assert.True(req.Ok);
+        Assert.Equal((joiner.Id, 0u, Protocol.JoinRequestFlagCoLaunchReady), (req.Src, req.JoinId, req.Body[0]));
+
+        // 2. Host sends JoinStateCoLaunchOffer -> joiner receives it
+        const uint joinId = 0x55AA1234u;
+        await host.SendRawAsync(JoinStatusCodec.Build(joiner.Id, joinId, Protocol.JoinStateCoLaunchOffer, Protocol.JoinReasonId("co-launch"), 0));
+        var st = SplitJoin(await joiner.ReadUntilAsync(Protocol.JoinStatusDown, Wait));
+        Assert.True(st.Ok);
+        Assert.Equal((host.Id, joinId), (st.Src, st.JoinId));
+        Assert.True(JoinStatusCodec.TryDecode(st.Body, out byte state, out byte rs, out _));
+        Assert.Equal((Protocol.JoinStateCoLaunchOffer, Protocol.JoinReasonId("co-launch")), (state, rs));
+
+        // 3. Host finishes loading and sends JoinStateHostLoaded -> joiner receives it, replies JoinerReady -> host receives it
+        await host.SendRawAsync(JoinStatusCodec.Build(joiner.Id, joinId, Protocol.JoinStateHostLoaded, Protocol.JoinReasonId("co-launch"), 0));
+        var hl = SplitJoin(await joiner.ReadUntilAsync(Protocol.JoinStatusDown, Wait));
+        Assert.True(hl.Ok);
+        Assert.Equal(joinId, hl.JoinId);
+        Assert.True(JoinStatusCodec.TryDecode(hl.Body, out byte hlState, out _, out _));
+        Assert.Equal(Protocol.JoinStateHostLoaded, hlState);
+
+        await joiner.SendRawAsync(WorldReceiver.BuildReady(joinId, 0));
+        var rdy = SplitJoin(await host.ReadUntilAsync(Protocol.JoinerReadyDown, Wait));
+        Assert.True(rdy.Ok);
+        Assert.Equal((joiner.Id, joinId), (rdy.Src, rdy.JoinId));
+
+        // 4. Host-load-failed rollback path: JoinAbortHostLoadFailed routes cleanly to joiner
+        await host.SendRawAsync(WorldReceiver.BuildAbort(joiner.Id, joinId, Protocol.JoinAbortHostLoadFailed));
+        var ab = SplitJoin(await joiner.ReadUntilAsync(Protocol.JoinAbortDown, Wait));
+        Assert.True(ab.Ok);
+        Assert.Equal((host.Id, joinId, Protocol.JoinAbortHostLoadFailed), (ab.Src, ab.JoinId, ab.Body[0]));
+    }
 }

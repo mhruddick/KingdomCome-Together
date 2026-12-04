@@ -1,6 +1,6 @@
 # Proposal / Plan: Fast Join Handshake & Parallel Co-Launch
 
-- **Status**: Phase A (Option 1) implemented; Phase B (Option 2) proposed for future milestone
+- **Status**: Implemented (Phase A & Phase B complete; see [ADR 0009](../docs/adr/0009-fast-join-and-parallel-colaunch.md))
 
 ## Problem & Measured Baseline
 
@@ -105,6 +105,6 @@ When the host picks an existing save (e.g. `playline1/save1019.whs`) from the `W
 - [x] **Task A3**: Pre-warm host `KCDMP.dll` + `KcdMpClient.exe --hosting --role host` at the armed main menu (holding `JoinStateSession` until `Gameplay started` while identifying the save on `Loading saved game`), shorten `WaitForGameAsync` retry cadence (`3000 ms -> 250 ms`), trim `ConnectGateRule.SettleS` / `JoinSettleAfterLoadS` (`10 s -> 3 s`) and `_autoNextUtc` (`2–3 s -> 250 ms`), and verify zero regressions on mid-session join & rejoin.
 
 ### Phase B — Option 2 (Parallel Co-Launch)
-- [ ] **Task B1**: Wire `WO-159` host save selection to pass the chosen `.whs` path to the pre-warmed host agent before issuing `wh_sys_LoadGame`, streaming the existing `.whs` directly to waiting joiners (`co_launch = true`).
-- [ ] **Task B2**: Add synchronized load-barrier handling: host arms immediate post-load pause on `Gameplay started` if co-launch joiner is still loading; joiner holds `WO-136` if joiner finishes before host; both release together when ready.
-- [ ] **Task B3**: Add disconnect/load-failure rollback tests (host fails, joiner fails, joiner joins late -> fallback to normal `WO-123` mid-session join) and record an ADR in `docs/adr/`.
+- [x] **Task B1**: Wire `WO-159` host save selection (`Home.Wo159.Wo159LoadAsync`) to call loopback `/co-launch` on the pre-warmed host agent during the 1.5 s video-stop settle before `wh_sys_LoadGame`, verifying and streaming the existing `.whs` directly to waiting joiners (`JoinRequestFlagCoLaunchReady` + `JoinStateCoLaunchOffer`).
+- [x] **Task B2**: Add synchronized load-barrier handling (`GameBridge.CoLaunch.cs`): host immediately arms `WO-123` + `WO-151` pause on `Gameplay started` if co-launch joiner is still loading; joiner holds `WO-136` until `JoinStateHostLoaded` if joiner finishes before host; both release together when ready.
+- [x] **Task B3**: Add eligibility, twin-switch (`KCDMP_TEST_COLAUNCH_OFF=1` / `--no-colaunch`), IPC, and real-relay wire/rollback tests (`M5CoLaunchTests.cs`, `Wo127RelayTests.cs`) and record [ADR 0009](../docs/adr/0009-fast-join-and-parallel-colaunch.md).
