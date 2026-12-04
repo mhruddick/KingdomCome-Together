@@ -113,6 +113,11 @@ int wo216_tests(int* passed) {
     WCHECK(hide_unbound(false, false) && !hide_unbound(true, false) && !hide_unbound(false, true), "an unbound body is hidden; a copy or a figure is not");
     WCHECK(streamable_name(63) && !streamable_name(65) && !streamable_name(0),
            "a name the stream cannot carry (the animal care's horses, 65) is never hidden: it can never be a copy");
+    WCHECK(is_players_dog("tvez_vorech") && is_players_dog("TVEZ_VORECH") &&
+           is_players_dog("player_dogCompanion_vorech") && is_players_dog("player_dogCompanion_custom") &&
+           !is_players_dog("ttac_dog_2") && !is_players_dog("tvez_vorech_extra") &&
+           !is_players_dog("") && !is_players_dog(nullptr),
+           "Mutt (tvez_vorech / player_dogCompanion*) is recognized as the player's own dog; village dogs are not");
     WCHECK(!load_storm_spawns(0) && !load_storm_spawns(kLoadSpawnStorm - 1) && load_storm_spawns(kLoadSpawnStorm) && load_storm_spawns(250),
            "a save-load spawn storm (>= 48 entities in one frame) trips B off before PostLoadReconstruction");
 

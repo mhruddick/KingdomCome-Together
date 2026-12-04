@@ -251,4 +251,34 @@ do
     noErrs("G")
 end
 
+-- (H) WO-216 joiner no_brains & WO-160 host-talk: Mutt is exempted by KCD2MP_W216Tick and never fires w160_conv
+do
+    local mutt = body("tvez_vorech", "Dog", 2, 0)
+    local vdog = body("h_dog", "Dog", 5, 0)
+    local man = body("h_man", "NPC", 4, 0)
+    KCD2MP.w137 = { joiner = true, host = false, active = true }
+    W216.on.no_brains = true
+    local mark = #LOG
+    KCD2MP_W216Tick()
+    check("H1: WO-216 tick exempts Mutt (tvez_vorech) as own-dog",
+          logCount("WO216-EXEMPT npc=tvez_vorech secs=30 why=own-dog", mark) == 1
+          and logCount("w216_exempt tvez_vorech on 30", mark) == 1)
+    check("H2: WO-216 tick does not exempt a village dog (control)",
+          logCount("WO216-EXEMPT npc=h_dog", mark) == 0)
+
+    KCD2MP.w137 = { joiner = false, host = true, active = true }
+    KCD2MP.w160.hostTalks = {}
+    KCD2MP.npcPuppets = {}
+    mark = #LOG
+    KCD2MP_W160HostTalk(mutt, player, "OnChatWithFocus")
+    check("H3: WO-160 host-talk skips Mutt (no w160_conv emitted)",
+          logCount("w160_conv on tvez_vorech", mark) == 0 and KCD2MP.w160.hostTalks["tvez_vorech"] == nil)
+    KCD2MP_W160HostTalk(man, player, "OnChatWithFocus")
+    check("H4: WO-160 host-talk still fires for regular NPCs (control)",
+          logCount("w160_conv on h_man", mark) == 1 and KCD2MP.w160.hostTalks["h_man"] ~= nil)
+    KCD2MP.w160.hostTalks = {}
+    KCD2MP.w137 = { joiner = false, host = false, active = false }
+    noErrs("H")
+end
+
 OUT = table.concat(RESULTS, "\n")

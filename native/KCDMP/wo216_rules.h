@@ -192,6 +192,28 @@ inline bool hide_unbound(bool bound, bool figure) { return !bound && !figure; }
 // is longer can never be a copy -- it stays shown here (suspended, frozen), never hidden while the host shows its own
 constexpr size_t kStreamNameMax = 63;
 inline bool streamable_name(size_t nameLen) { return nameLen > 0 && nameLen <= kStreamNameMax; }
+// The player's own dog (Mutt: WO-158 S2 / WO-191 dog sync): never frozen, hidden or counted by B on the joiner.
+inline bool is_players_dog(const char* name) {
+    if (!name || !*name) return false;
+    auto eqi = [](const char* a, const char* b) {
+        for (; *a && *b; ++a, ++b) {
+            const char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a + 32) : *a;
+            const char cb = (*b >= 'A' && *b <= 'Z') ? static_cast<char>(*b + 32) : *b;
+            if (ca != cb) return false;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    auto prefixi = [](const char* s, const char* p) {
+        for (; *p; ++s, ++p) {
+            if (!*s) return false;
+            const char cs = (*s >= 'A' && *s <= 'Z') ? static_cast<char>(*s + 32) : *s;
+            const char cp = (*p >= 'A' && *p <= 'Z') ? static_cast<char>(*p + 32) : *p;
+            if (cs != cp) return false;
+        }
+        return true;
+    };
+    return eqi(name, "tvez_vorech") || prefixi(name, "player_dogcompanion");
+}
 // Save-load storm guard: CGameSerialize::LoadEntities spawns hundreds of entities in one frame before a pause-menu load's kcd.log line
 // reaches the agent. Pausing any body during PostLoadReconstruction stalls the loading screen ~55 s ("Loading screen timeouted while
 // still in post load reconstruction!"), so a single-frame spawn storm trips B off immediately until role cycles through 0 -> 2.

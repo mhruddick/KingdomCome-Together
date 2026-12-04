@@ -22511,6 +22511,7 @@ function KCD2MP_W160HostTalk(npc, user, via)
     local name = nil
     pcall(function() name = npc:GetName() end)
     if not name or not string.find(name, "^[%w_]+$") or KCD2MP.npcPuppets[name] then return end
+    if KCD2MP_W131IsPlayersDog and KCD2MP_W131IsPlayersDog(name) then return end
     local t = w.hostTalks[name]
     if t then t.since = os.clock(); return end
     w.hostTalks[name] = { since = os.clock(), via = tostring(via) }
@@ -37095,7 +37096,7 @@ do
         end
         return true
     end
-    -- the agent, every 5 s on a joiner: the horse this player rides (or owns as companion) stays exempt
+    -- the agent, every 5 s on a joiner: the horse this player rides (or owns as companion) and their own dog (Mutt) stay exempt
     function KCD2MP_W216Tick()
         if KCD2MP_W136Held and KCD2MP_W136Held() then return false end
         if not KCD2MP_W216JoinerBrainsOff() then return false end
@@ -37104,6 +37105,11 @@ do
         if m then W216.exemptAt[m] = nil; KCD2MP_W216Exempt(m, 30, "ridden") end
         local own = KCD2MP.w160 and KCD2MP.w160.ownHorse and KCD2MP.w160.ownHorse.name or nil
         if own and own ~= m then W216.exemptAt[own] = nil; KCD2MP_W216Exempt(own, 30, "own-horse") end
+        for dn in pairs(KCD2MP_W131_PAUSE_EXEMPT_NAMES or {}) do
+            local de = nil
+            pcall(function() de = System.GetEntityByName(dn) end)
+            if de then W216.exemptAt[dn] = nil; KCD2MP_W216Exempt(dn, 30, "own-dog") end
+        end
         return true
     end
     for k, label in pairs(W216.NAMES) do

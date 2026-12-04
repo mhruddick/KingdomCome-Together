@@ -219,6 +219,8 @@ bool b_hide(uint32_t eid, bool hide) {
 
 bool ours(const char* name) {
     if (!name || !*name || std::strncmp(name, "kcd2mp", 6) == 0 || std::strncmp(name, "kcdmp", 5) == 0) return true;
+    // Each player keeps their own Mutt (WO-158 S2 / WO-191 dog sync): never hidden, frozen or counted here
+    if (wo216rules::is_players_dog(name)) return true;
     // WO-217 0.1 (dialog_twins): the engine's dialogue twins are its conversation's actors -- never hidden, frozen or counted here
     return wo217rules::engine_dialog_twin(name) && wo217::on(wo217rules::kBitDialogTwins);
 }
