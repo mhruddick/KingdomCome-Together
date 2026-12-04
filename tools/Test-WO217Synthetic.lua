@@ -64,6 +64,7 @@ MERGE_STACKS = {}   -- optional: class GUID -> true to emulate engine stack merg
 local function mkInventory()
     local inv = { list = {} }
     INVS[#INVS + 1] = inv
+    inv._id = "inv_" .. tostring(#INVS)
     inv.GetInventoryTable = function(self) local t = {}; for i, w in ipairs(self.list) do t[i] = w end; return t end
     inv.CreateItem = function(self, cls, hp, amt) local w = newItem(cls, hp, amt); self.list[#self.list + 1] = w; return true end
     inv.AddItem = function(self, w)
@@ -95,9 +96,35 @@ local function mkInventory()
         end
         return false
     end
+    inv.MoveItemOfClass = function(self, dstInvId, cls, amt, changeOwner)
+        local dst = nil
+        for _, other in ipairs(INVS) do if other._id == dstInvId then dst = other; break end end
+        if not dst or not amt or amt <= 0 then return 0 end
+        local need, moved = amt, 0
+        local snap = {}; for i, w in ipairs(self.list) do snap[i] = w end
+        for _, w in ipairs(snap) do
+            if need <= 0 then break end
+            local it = ITEMS[w]
+            if it and it.class == cls then
+                if it.amount <= need then
+                    local take = it.amount
+                    dst:AddItem(w)
+                    need = need - take
+                    moved = moved + take
+                else
+                    it.amount = it.amount - need
+                    local splitW = newItem(cls, it.health, need)
+                    dst:AddItem(splitW)
+                    moved = moved + need
+                    need = 0
+                end
+            end
+        end
+        return moved
+    end
     inv.RemoveItem = function(self, w) for i, x in ipairs(self.list) do if x == w then table.remove(self.list, i); return w end end end
     inv.GetCountOfClass = function(self, cls) local n = 0; for _, w in ipairs(self.list) do if ITEMS[w] and ITEMS[w].class == cls then n = n + ITEMS[w].amount end end; return n end
-    inv.GetId = function() return "inv" end
+    inv.GetId = function(self) return self._id end
     return inv
 end
 NEXTID = 5000
@@ -929,6 +956,98 @@ local hShotNest = mkNest("hshot_nest", "Nest1[Stash/nest201_aaaaaaaa-bbbb-cccc-d
 KCD2MP_W217HostNestShot(1, treeKey201, 610.0, 710.0, 30.0, 0, 0, 0, 0)
 check("R5d Host receives Joiner nest shot, marks shot=1 on Host for .whs save, and broadcasts knockdown",
     hShotNest.shot == 1 and hShotNest.afterShotCount == 1 and #events("w217_nest") == 1)
+
+-- ================= M6: wallet-safe money escrow & multi-stack corpse groschen =================
+local MONEY = "5ef63059-322e-4e1b-abe8-926e100c770e"
+MERGE_STACKS = { [MONEY] = true }
+
+-- M6a: Joiner with existing 25,358 decigroschen wallet loots 156 from corpse via MoveItemOfClass:
+-- wallet WUID stays in player.inventory the entire time, never moved through scratch, exact conservation on grant & refuse.
+world(); asJoiner()
+player.inventory:CreateItem(MONEY, 1, 25358)
+local walletW = player.inventory.list[1]
+local mb = mkBody("dealer_trabant_3", 101, 100, 10)
+BasicAIActions.OnLoot(mb, player, 1)
+KCD2MP_W217BodyList("dealer_trabant_3", 1, 1, 1, {
+    { id = "hm1", cls = MONEY, amt = 156, hp = 1, worn = 0, stolen = 1, owner = "dealer_trabant_3" },
+    { id = "hm2", cls = MONEY, amt = 72, hp = 1, worn = 0, stolen = 1, owner = "dealer_trabant_3" },
+    { id = "hm3", cls = MONEY, amt = 45, hp = 1, worn = 0, stolen = 1, owner = "dealer_trabant_3" },
+})
+check("M6c multi-stack money (156+72+45) coalesces into one 273-decigroschen stack on joiner copy",
+    count(mb.inventory, MONEY) == 273 and #mb.inventory.list == 1,
+    string.format("amt=%d stacks=%d", count(mb.inventory, MONEY), #mb.inventory.list))
+local madeBefore = W217.L.stats.made
+KCD2MP_W217BodyList("dealer_trabant_3", 2, 1, 1, {
+    { id = "hm1", cls = MONEY, amt = 156, hp = 1, worn = 0, stolen = 1, owner = "dealer_trabant_3" },
+    { id = "hm2", cls = MONEY, amt = 72, hp = 1, worn = 0, stolen = 1, owner = "dealer_trabant_3" },
+    { id = "hm3", cls = MONEY, amt = 45, hp = 1, worn = 0, stolen = 1, owner = "dealer_trabant_3" },
+})
+check("M6c repeated multi-stack BodyList causes zero stack churn",
+    W217.L.stats.made == madeBefore and count(mb.inventory, MONEY) == 273)
+
+-- Joiner takes 156 of 273 (partial take merged onto existing 25,358 wallet -> 25,514)
+ITEMS[mb.inventory.list[1]].amount = 117
+ITEMS[walletW].amount = 25514
+LOG = {}
+KCD2MP_W217LootPoll()
+local mrq = events("w217_treq")[1] or ""
+local mtok = string.match(mrq, "^(%S+)")
+check("M6a merged groschen take escrows 156 via MoveItemOfClass while walletW stays in player.inventory at 25358",
+    mtok ~= nil and mrq:find(" dealer_trabant_3 hm1 " .. MONEY .. " 156", 1, true) ~= nil
+    and player.inventory:HasItem(walletW) and count(player.inventory, MONEY) == 25358
+    and count(esc().inventory, MONEY) == 156, mrq)
+KCD2MP_W217TakeResult(mtok, "grant", "dealer_trabant_3", "hm1", "dealer_trabant_3", 1)
+check("M6a granted groschen take merges 156 back onto unchanged walletW (25514)",
+    player.inventory:HasItem(walletW) and count(player.inventory, MONEY) == 25514 and count(esc().inventory, MONEY) == 0)
+
+-- M6b: Fallback when MoveItemOfClass is absent (in-place DeleteItem, never splitInEscrow) + refuse leaves wallet untouched
+player.inventory.MoveItemOfClass = nil
+ITEMS[mb.inventory.list[1]].amount = 0
+table.remove(mb.inventory.list, 1)
+ITEMS[walletW].amount = 25631   -- +117
+LOG = {}
+KCD2MP_W217LootPoll()
+local mrq2 = events("w217_treq")[1] or ""
+local mtok2 = string.match(mrq2, "^(%S+)")
+check("M6b fallback in-place DeleteItem keeps walletW in player.inventory at 25514 and escrows 117",
+    mtok2 ~= nil and player.inventory:HasItem(walletW) and count(player.inventory, MONEY) == 25514 and count(esc().inventory, MONEY) == 117, mrq2)
+KCD2MP_W217TakeResult(mtok2, "refuse", "dealer_trabant_3", "hm1", "gone", 0)
+check("M6b refused groschen take keeps walletW at 25514 and clears escrow",
+    player.inventory:HasItem(walletW) and count(player.inventory, MONEY) == 25514 and count(esc().inventory, MONEY) == 0)
+local refusedSplit = W217.L.splitInEscrow(esc(), player, walletW, MONEY, 1, 25514, 100, "-", 0)
+check("M6b L.splitInEscrow hard-refuses moving player wallet through scratch",
+    refusedSplit == nil and player.inventory:HasItem(walletW) and count(player.inventory, MONEY) == 25514)
+
+-- M6d: Host fulfills partial (200) and full (273) take across 3 separate money stacks (156+72+45) + cancel restores exact total
+MERGE_STACKS = {}
+world(); asHost(1)
+W217.L.hostQueue = {}; W217.L.splitRemap = {}
+local hmb = mkBody("dealer_trabant_3", 101, 100, 10)
+hmb.inventory:CreateItem(MONEY, 1, 156)
+hmb.inventory:CreateItem(MONEY, 1, 72)
+hmb.inventory:CreateItem(MONEY, 1, 45)
+local hm1Id = key(hmb.inventory.list[1])
+KCD2MP_W217HostOpen(1, "dealer_trabant_3")
+LOG = {}
+KCD2MP_W217HostTakeReq(1, "801", "dealer_trabant_3", hm1Id, MONEY, 200)
+local hmtres = events("w217_tres")[1] or ""
+check("M6d Host grants 200 across split money stacks (156+72+45 -> 73 left, single 200 stack in escrow)",
+    hmtres:find("1 801 grant dealer_trabant_3 " .. hm1Id, 1, true) == 1
+    and count(hmb.inventory, MONEY) == 73 and count(esc().inventory, MONEY) == 200 and #esc().inventory.list == 1,
+    string.format("left=%d esc=%d escStacks=%d tres=%s", count(hmb.inventory, MONEY), count(esc().inventory, MONEY), #esc().inventory.list, hmtres))
+KCD2MP_W217HostAck(1, "801", "cancel")
+check("M6d Host cancel returns exact 200 back to corpse -> 273 total",
+    count(hmb.inventory, MONEY) == 273 and count(esc().inventory, MONEY) == 0, count(hmb.inventory, MONEY))
+-- Full take of all 273 across all 3 stacks (also test fallback without MoveItemOfClass on host)
+hmb.inventory.MoveItemOfClass = nil
+LOG = {}
+KCD2MP_W217HostTakeReq(1, "802", "dealer_trabant_3", hm1Id, MONEY, 273)
+check("M6d Host fallback multi-stack take grants all 273 (0 left on corpse, 273 in escrow)",
+    (events("w217_tres")[1] or ""):find("1 802 grant ", 1, true) == 1
+    and count(hmb.inventory, MONEY) == 0 and count(esc().inventory, MONEY) == 273,
+    string.format("left=%d esc=%d", count(hmb.inventory, MONEY), count(esc().inventory, MONEY)))
+KCD2MP_W217HostAck(1, "802", "applied")
+check("M6d Host ack deletes escrowed 273", count(esc().inventory, MONEY) == 0 and count(hmb.inventory, MONEY) == 0)
 
 check("no Lua errors", #ERRS == 0, ERRS[1])
 local pass, fail = 0, 0

@@ -35517,7 +35517,9 @@ do
             local icon = r.icon
             local mark = c4_mark_of(r, voteIdx, marks)
             if mark and (icon == "" or over) then icon = mark end   -- off: a row with an icon of its own keeps it
-            flat[#flat + 1] = r.text; flat[#flat + 1] = r.used; flat[#flat + 1] = icon; flat[#flat + 1] = r.diff; flat[#flat + 1] = r.val
+            -- GUIModule C_UIHudInteractiveDialog::SetDialogSequences multiplies row+0x1C (decigroschen) by 0.1f before pushing to SequenceList.
+            local val = (tonumber(r.val) or 0) / 10
+            flat[#flat + 1] = r.text; flat[#flat + 1] = r.used; flat[#flat + 1] = icon; flat[#flat + 1] = r.diff; flat[#flat + 1] = val
         end
         pcall(UIAction.SetArray, "hud", 0, "SequenceList", flat)
         pcall(UIAction.CallFunction, "hud", 0, "SetDialogSequences", right ~= false)
@@ -39335,6 +39337,7 @@ do
     L.SESSION_S = 600.0    -- a live session is over after 10 minutes, or when the player is 6 m from the body with no screen open
     L.ESCROW = "kcd2mp_w217_escrow"
     L.SCRATCH = "kcd2mp_w217_scratch"
+    L.MONEY_CLS = "5ef63059-322e-4e1b-abe8-926e100c770e"
     L.hostQueue = L.hostQueue or {}
     L.splitRemap = L.splitRemap or {}
 
@@ -40106,10 +40109,114 @@ do
         L.setActive()
         return true
     end
+    function L.classTotal(e, cls)
+        local tot = 0
+        for _, v in pairs(L.ids(e)) do
+            if v.cls == cls then tot = tot + (v.amt or 0) end
+        end
+        return tot
+    end
+
+    -- Deduct takeAmt of groschen (5ef63059) directly from player.inventory into esc without ever moving
+    -- player's existing money wallet into kcd2mp_w217_scratch. Preserves the wallet's Instance GUID,
+    -- avoids inflating MoneyCollected by the full wallet balance, and strictly conserves total groschen.
+    function L.escrowPlayerMoneyInPlace(esc, cand, hp, takeAmt)
+        if not (esc and esc.inventory and player and player.inventory and cand and takeAmt > 0 and cand.amt > takeAmt) then return nil end
+        local cls = L.MONEY_CLS
+        local beforeTotal = L.classTotal(player, cls)
+        if beforeTotal < takeAmt then return nil end
+        local owner, stolen = L.flagsOf(cand.w)
+        local escBefore = L.ids(esc)
+        -- Primary path: engine-native partial-stack move (ItemUtils.GiveItem's own API; never calls DeleteItem/CreateItem on an open UI).
+        if type(player.inventory.MoveItemOfClass) == "function" and type(esc.inventory.GetId) == "function" then
+            local okId, escInvId = pcall(function() return esc.inventory:GetId() end)
+            if okId and escInvId ~= nil then
+                pcall(function() player.inventory:MoveItemOfClass(escInvId, cls, takeAmt, false) end)
+                local afterTotal = L.classTotal(player, cls)
+                local moved = beforeTotal - afterTotal
+                if moved == takeAmt then
+                    local takeW = nil
+                    for k, v in pairs(L.ids(esc)) do
+                        if v.cls == cls and (not escBefore[k] or v.amt == escBefore[k].amt + takeAmt) and v.amt == takeAmt then
+                            takeW = v.w; break
+                        end
+                    end
+                    if not takeW and L.classTotal(esc, cls) == takeAmt then
+                        L.clearStash(esc)
+                        pcall(function() esc.inventory:CreateItem(cls, hp or 1, takeAmt) end)
+                        for _, v in pairs(L.ids(esc)) do
+                            if v.cls == cls and v.amt == takeAmt then takeW = v.w; break end
+                        end
+                    end
+                    if takeW then
+                        if tonumber(stolen) == 1 or (owner and owner ~= "-") then L.setFlags(takeW, owner or "-", stolen or 0) end
+                        return takeW
+                    end
+                    for _, v in pairs(L.ids(esc)) do
+                        if v.cls == cls then L.move(esc, v.w, player) end
+                    end
+                    local rest = beforeTotal - L.classTotal(player, cls)
+                    if rest > 0 then pcall(function() player.inventory:CreateItem(cls, hp or 1, rest) end) end
+                    L.clearStash(esc)
+                    return nil
+                elseif moved ~= 0 then
+                    lg("WO217-LOOT money-move-mismatch want=%d moved=%d before=%d after=%d -- rolled back",
+                        takeAmt, moved, beforeTotal, afterTotal)
+                    for _, v in pairs(L.ids(esc)) do
+                        if v.cls == cls then L.move(esc, v.w, player) end
+                    end
+                    local rest = beforeTotal - L.classTotal(player, cls)
+                    if rest > 0 then pcall(function() player.inventory:CreateItem(cls, hp or 1, rest) end) end
+                    L.clearStash(esc)
+                    return nil
+                end
+            end
+        end
+        -- Fallback path (environments without MoveItemOfClass): deduct takeAmt in place on player.inventory, never moving the wallet out.
+        pcall(function() player.inventory:DeleteItem(cand.w, takeAmt) end)
+        local afterTotal = L.classTotal(player, cls)
+        local deducted = beforeTotal - afterTotal
+        if deducted == 0 and type(player.inventory.DeleteItemOfClass) == "function" then
+            pcall(function() player.inventory:DeleteItemOfClass(cls, takeAmt) end)
+            afterTotal = L.classTotal(player, cls)
+            deducted = beforeTotal - afterTotal
+        end
+        if deducted ~= takeAmt then
+            lg("WO217-LOOT money-escrow-mismatch want=%d deducted=%d before=%d after=%d -- refusing to split wallet",
+                takeAmt, deducted, beforeTotal, afterTotal)
+            if deducted > 0 then
+                pcall(function() player.inventory:CreateItem(cls, hp or 1, deducted) end)
+            end
+            return nil
+        end
+        local bTake = L.ids(esc)
+        pcall(function() esc.inventory:CreateItem(cls, hp or 1, takeAmt) end)
+        local takeW = nil
+        for k, v in pairs(L.ids(esc)) do
+            if not bTake[k] and v.cls == cls and v.amt == takeAmt then takeW = v.w; break end
+        end
+        if not takeW then
+            for k, v in pairs(L.ids(esc)) do
+                if v.cls == cls and bTake[k] and v.amt == bTake[k].amt + takeAmt then takeW = v.w; break end
+            end
+        end
+        if not takeW then
+            L.clearStash(esc)
+            pcall(function() player.inventory:CreateItem(cls, hp or 1, takeAmt) end)
+            return nil
+        end
+        if tonumber(stolen) == 1 or (owner and owner ~= "-") then L.setFlags(takeW, owner or "-", stolen or 0) end
+        return takeW
+    end
+
     -- M2: split takeAmt out of item w (curAmt > takeAmt) inside target via isolated scratch stash moves only (remW moves back to target
     -- BEFORE takeW is created in esc so stackable CreateItem never merges onto remW or any escrowed item). Returns (takeW, newRemKey).
     function L.splitInEscrow(esc, target, w, cls, hp, curAmt, takeAmt, owner, stolen)
         if not (esc and target and curAmt > takeAmt and takeAmt > 0) then return nil, nil end
+        if target == player and cls == L.MONEY_CLS then
+            lg("WO217-LOOT split-refused: player wallet must never be moved through scratch")
+            return nil, nil
+        end
         local work = L.scratch()
         if not work then return nil, nil end
         local remAmt = curAmt - takeAmt
@@ -40165,12 +40272,12 @@ do
     function L.escrowPlayerTake(esc, pl, prevPinv, directLid, cls, hp, takeAmt)
         if not esc or takeAmt <= 0 then return nil end
         if directLid and pl[directLid] and pl[directLid].amt == takeAmt then
-            pcall(function() player.actor:UnequipInventoryItem(pl[directLid].w) end)
+            if cls ~= L.MONEY_CLS then pcall(function() player.actor:UnequipInventoryItem(pl[directLid].w) end) end
             if L.move(player, pl[directLid].w, esc) then return pl[directLid].w end
         end
         for pk, pv in pairs(pl) do
             if not prevPinv[pk] and pv.cls == cls and pv.amt == takeAmt then
-                pcall(function() player.actor:UnequipInventoryItem(pv.w) end)
+                if cls ~= L.MONEY_CLS then pcall(function() player.actor:UnequipInventoryItem(pv.w) end) end
                 if L.move(player, pv.w, esc) then return pv.w end
             end
         end
@@ -40183,9 +40290,12 @@ do
             end
         end
         if cand then
-            pcall(function() player.actor:UnequipInventoryItem(cand.w) end)
+            if cand.cls ~= L.MONEY_CLS then pcall(function() player.actor:UnequipInventoryItem(cand.w) end) end
             if cand.amt == takeAmt then
                 if L.move(player, cand.w, esc) then return cand.w end
+            elseif cand.cls == L.MONEY_CLS then
+                local takeW = L.escrowPlayerMoneyInPlace(esc, cand, cand.hp or hp or 1, takeAmt)
+                if takeW then return takeW end
             else
                 local owner, stolen = L.flagsOf(cand.w)
                 local takeW = L.splitInEscrow(esc, player, cand.w, cand.cls, cand.hp or hp or 1, cand.amt, takeAmt, owner, stolen)
@@ -40289,6 +40399,88 @@ do
         end
     end
 
+    -- Deduct reqAmt of groschen (5ef63059) across multiple money stacks on a host corpse/chest into one coalesced WUID in esc.
+    function L.escrowHostMoneyMulti(esc, e, reqAmt, owner, stolen)
+        if not (esc and esc.inventory and e and e.inventory and reqAmt > 0) then return nil end
+        local cls = L.MONEY_CLS
+        local beforeTotal = L.classTotal(e, cls)
+        if beforeTotal < reqAmt then return nil end
+        if type(e.inventory.MoveItemOfClass) == "function" and type(esc.inventory.GetId) == "function" then
+            local okId, escInvId = pcall(function() return esc.inventory:GetId() end)
+            if okId and escInvId ~= nil then
+                pcall(function() e.inventory:MoveItemOfClass(escInvId, cls, reqAmt, false) end)
+                local moved = beforeTotal - L.classTotal(e, cls)
+                if moved == reqAmt then
+                    local escItems = {}
+                    for _, v in pairs(L.ids(esc)) do
+                        if v.cls == cls then escItems[#escItems + 1] = v end
+                    end
+                    if #escItems == 1 and escItems[1].amt == reqAmt then
+                        if tonumber(stolen) == 1 or (owner and owner ~= "-") then L.setFlags(escItems[1].w, owner or "-", stolen or 0) end
+                        return escItems[1].w
+                    end
+                    if L.classTotal(esc, cls) == reqAmt then
+                        L.clearStash(esc)
+                        pcall(function() esc.inventory:CreateItem(cls, 1, reqAmt) end)
+                        for _, v in pairs(L.ids(esc)) do
+                            if v.cls == cls and v.amt == reqAmt then
+                                if tonumber(stolen) == 1 or (owner and owner ~= "-") then L.setFlags(v.w, owner or "-", stolen or 0) end
+                                return v.w
+                            end
+                        end
+                    end
+                end
+                for _, v in pairs(L.ids(esc)) do
+                    if v.cls == cls then L.move(esc, v.w, e) end
+                end
+                L.clearStash(esc)
+                if L.classTotal(e, cls) ~= beforeTotal then return nil end
+            end
+        end
+        local stacks = {}
+        for k, v in pairs(L.ids(e)) do
+            if v.cls == cls then stacks[#stacks + 1] = { k = k, v = v } end
+        end
+        table.sort(stacks, function(a, b) return a.k < b.k end)
+        local need = reqAmt
+        for _, st in ipairs(stacks) do
+            if need <= 0 then break end
+            if st.v.amt <= need then
+                if not L.move(e, st.v.w, esc) then break end
+                need = need - st.v.amt
+            else
+                local so, ss = L.flagsOf(st.v.w)
+                local takeW = L.splitInEscrow(esc, e, st.v.w, cls, st.v.hp or 1, st.v.amt, need, so, ss)
+                if not takeW then break end
+                need = 0
+            end
+        end
+        if need ~= 0 or (beforeTotal - L.classTotal(e, cls)) ~= reqAmt then
+            for _, v in pairs(L.ids(esc)) do
+                if v.cls == cls then L.move(esc, v.w, e) end
+            end
+            L.clearStash(esc)
+            return nil
+        end
+        local escItems = {}
+        for _, v in pairs(L.ids(esc)) do
+            if v.cls == cls then escItems[#escItems + 1] = v end
+        end
+        if #escItems == 1 and escItems[1].amt == reqAmt then
+            if tonumber(stolen) == 1 or (owner and owner ~= "-") then L.setFlags(escItems[1].w, owner or "-", stolen or 0) end
+            return escItems[1].w
+        end
+        L.clearStash(esc)
+        pcall(function() esc.inventory:CreateItem(cls, 1, reqAmt) end)
+        for _, v in pairs(L.ids(esc)) do
+            if v.cls == cls and v.amt == reqAmt then
+                if tonumber(stolen) == 1 or (owner and owner ~= "-") then L.setFlags(v.w, owner or "-", stolen or 0) end
+                return v.w
+            end
+        end
+        return nil
+    end
+
     -- a joiner's take: whole WUID or partial stack delta, if the body/chest still has enough
     function KCD2MP_W217HostTakeReq(peer, tok, name, hostId, cls, amt)
         name, hostId, tok, peer, cls = tostring(name), tostring(hostId), tostring(tok), tostring(peer), tostring(cls)
@@ -40299,32 +40491,47 @@ do
         local e = L.resolve(name)
         local idsMap = e and L.ids(e) or {}
         local resolvedId, have = L.resolveHostId(idsMap, name, hostId, cls)
-        if e and have and have.amt >= reqAmt and L.hasHostEscClass(name, have.cls) then
+        local multiMoney = (cls == L.MONEY_CLS) and e ~= nil and ((not have) or have.amt < reqAmt) and (L.classTotal(e, cls) >= reqAmt)
+        if e and ((have and have.amt >= reqAmt) or multiMoney) and L.hasHostEscClass(name, have and have.cls or cls) then
+            local qCls = have and have.cls or cls
             L.hostQueue = L.hostQueue or {}
-            L.hostQueue[#L.hostQueue + 1] = { peer = peer, tok = tok, name = name, hostId = hostId, cls = have.cls, amt = reqAmt, at = now }
+            L.hostQueue[#L.hostQueue + 1] = { peer = peer, tok = tok, name = name, hostId = hostId, cls = qCls, amt = reqAmt, at = now }
             lg("WO217-LOOT host-queue body=%s item=%s cls=%s amt=%d tok=%s peer=%s -- queued behind active same-class escrow",
-                name, hostId, have.cls, reqAmt, tok, peer)
+                name, hostId, qCls, reqAmt, tok, peer)
             L.setActive()
             return true
         end
         ledger("host", "request", name, hostId, cls, reqAmt, tok, "peer=" .. peer)
-        if not have or have.amt < reqAmt then
+        if not multiMoney and (not have or have.amt < reqAmt) then
             ledger("host", "refuse", name, hostId, cls, reqAmt, tok, "why=gone")
             L.stats.refusals = L.stats.refusals + 1
             KCD2MP_EmitEvent("w217_tres", string.format("%s %s refuse %s %s gone 0", peer, tok, name, hostId))
-            if have and have.amt < reqAmt then L.hostSend(name, true) end
+            if (have and have.amt < reqAmt) or (cls == L.MONEY_CLS and e and L.classTotal(e, cls) > 0) then L.hostSend(name, true) end
             return false
         end
-        local owner, stolen = L.flagsOf(have.w)
+        local refHave = have
+        if not refHave and multiMoney then
+            local bestK = nil
+            for k, v in pairs(idsMap) do
+                if v.cls == cls and (not bestK or k < bestK) then bestK = k; refHave = v end
+            end
+            resolvedId = bestK or resolvedId
+        end
+        local itemCls = refHave and refHave.cls or cls
+        local itemHp = refHave and refHave.hp or 1
+        local owner, stolen = "-", 0
+        if refHave then owner, stolen = L.flagsOf(refHave.w) end
         local esc, escName = L.allocEscrow()
         local escW, remKey = nil, nil
-        local partial = have.amt > reqAmt
+        local partial = multiMoney and (L.classTotal(e, cls) > reqAmt) or (have ~= nil and have.amt > reqAmt)
         if not esc then
-            ledger("host", "refuse", name, hostId, have.cls, reqAmt, tok, "why=move-failed")
+            ledger("host", "refuse", name, hostId, itemCls, reqAmt, tok, "why=move-failed")
             KCD2MP_EmitEvent("w217_tres", string.format("%s %s refuse %s %s busy 0", peer, tok, name, hostId))
             return false
         end
-        if partial then
+        if multiMoney then
+            escW = L.escrowHostMoneyMulti(esc, e, reqAmt, owner, stolen)
+        elseif partial then
             escW, remKey = L.splitInEscrow(esc, e, have.w, have.cls, have.hp, have.amt, reqAmt, owner, stolen)
             if remKey then
                 L.recordSplitRemap(name, resolvedId, remKey)
@@ -40335,20 +40542,20 @@ do
         end
         if not escW then
             L.clearStash(esc)
-            ledger("host", "refuse", name, hostId, have.cls, reqAmt, tok, "why=move-failed")
+            ledger("host", "refuse", name, hostId, itemCls, reqAmt, tok, "why=move-failed")
             KCD2MP_EmitEvent("w217_tres", string.format("%s %s refuse %s %s busy 0", peer, tok, name, hostId))
             return false
         end
         L.markChestTouched(e)
         L.hostEsc[peer .. ":" .. tok] = { w = escW, esc = esc, escName = escName, body = name, hostId = remKey or resolvedId,
-                                          reqHostId = hostId, cls = have.cls, amt = reqAmt, hp = have.hp,
+                                          reqHostId = hostId, cls = itemCls, amt = reqAmt, hp = itemHp,
                                           owner = owner, stolen = stolen, partial = partial, peer = peer, at = now }
         L.stats.grants = L.stats.grants + 1
-        ledger("host", "grant", name, hostId, have.cls, reqAmt, tok, string.format("stolen=%d owner=%s", stolen, owner))
-        ledger("host", "removed", name, hostId, have.cls, reqAmt, tok, "into=escrow")
+        ledger("host", "grant", name, hostId, itemCls, reqAmt, tok, string.format("stolen=%d owner=%s", stolen, owner))
+        ledger("host", "removed", name, hostId, itemCls, reqAmt, tok, "into=escrow")
         KCD2MP_EmitEvent("w217_tres", string.format("%s %s grant %s %s %s %d", peer, tok, name, hostId, owner, stolen))
         if KCD2MP.w134 and KCD2MP.w134.bodySig then KCD2MP.w134.bodySig[name] = nil end   -- WO-134's watch sends the new state to the others
-        if W134 and W134.noteTake and not KCD2MP_W217IsChestKey(name) then pcall(W134.noteTake, name, have.cls, peer, reqAmt) end
+        if W134 and W134.noteTake and not KCD2MP_W217IsChestKey(name) then pcall(W134.noteTake, name, itemCls, peer, reqAmt) end
         L.hostSend(name, false)
         L.setActive()
         return true
@@ -40545,6 +40752,32 @@ do
         for i = 1, acc.n do for _, it in ipairs(acc.parts[i]) do list[#list + 1] = it end end
         L.apply(name, rev, list)
     end
+    -- Coalesce multiple groschen (5ef63059) stacks from a host body/chest into one logical stack on the joiner copy
+    -- (KCD2 auto-merges money on AddItem; keeping separate wire rows causes stack churn and unmapped remainder coins).
+    function L.coalesceMoneyList(list)
+        local out = {}
+        local moneyIdx = nil
+        for _, it in ipairs(list) do
+            if it.cls == L.MONEY_CLS then
+                if not moneyIdx then
+                    out[#out + 1] = {
+                        id = it.id, cls = it.cls, amt = it.amt or 0, hp = it.hp or 1,
+                        worn = it.worn or 0, stolen = it.stolen or 0, owner = it.owner or "-",
+                    }
+                    moneyIdx = #out
+                else
+                    local m = out[moneyIdx]
+                    m.amt = (m.amt or 0) + (it.amt or 0)
+                    if (it.stolen or 0) == 1 then m.stolen = 1 end
+                    if (not m.owner or m.owner == "-") and it.owner and it.owner ~= "-" then m.owner = it.owner end
+                end
+            else
+                out[#out + 1] = it
+            end
+        end
+        return out
+    end
+
     -- the copy follows the host's list by its ids (including live stack count/condition updates via scratch stash)
     function L.apply(name, rev, list)
         local w = KCD2MP.w134
@@ -40559,6 +40792,7 @@ do
         end
         s.takeQueue = s.takeQueue or {}
         if rev < (s.rev or 0) then return end
+        list = L.coalesceMoneyList(list)
         s.rev = rev
         s.lastList = list
         L.stats.applied = L.stats.applied + 1
@@ -40567,9 +40801,23 @@ do
         local mapped = {}
         for hid, lid in pairs(s.map) do if have[lid] then mapped[lid] = hid else s.map[hid] = nil end end
         local inList = {}
-        for _, it in ipairs(list) do inList[it.id] = true end
+        local moneyHostId = nil
+        for _, it in ipairs(list) do
+            inList[it.id] = true
+            if it.cls == L.MONEY_CLS and not moneyHostId then moneyHostId = it.id end
+        end
+        if moneyHostId and not s.map[moneyHostId] then
+            for hid, lid in pairs(s.map) do
+                if not inList[hid] and have[lid] and have[lid].cls == L.MONEY_CLS then
+                    s.map[hid] = nil
+                    s.map[moneyHostId] = lid
+                    mapped[lid] = moneyHostId
+                    break
+                end
+            end
+        end
         local function rebindOrphaned(entry)
-            if entry.partial and not inList[entry.hid] then
+            if (entry.partial or entry.cls == L.MONEY_CLS) and not inList[entry.hid] then
                 for _, it in ipairs(list) do
                     if it.cls == entry.cls then
                         if entry.lid and have[entry.lid] and not s.map[it.id] then
@@ -40591,10 +40839,10 @@ do
         for _, it in ipairs(list) do
             local pendTake = 0
             for _, t in pairs(s.pend) do
-                if t.hid == it.id then pendTake = pendTake + (t.amt or 0) end
+                if t.hid == it.id or (it.cls == L.MONEY_CLS and t.cls == L.MONEY_CLS) then pendTake = pendTake + (t.amt or 0) end
             end
             for _, q in ipairs(s.takeQueue) do
-                if q.hid == it.id then pendTake = pendTake + (q.amt or 0) end
+                if q.hid == it.id or (it.cls == L.MONEY_CLS and q.cls == L.MONEY_CLS) then pendTake = pendTake + (q.amt or 0) end
             end
             local hostNet = math.max(0, it.amt - pendTake)
             local lid = s.map[it.id]

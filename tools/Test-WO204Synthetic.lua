@@ -243,6 +243,20 @@ do
     ui = {}
     KCD2MP_W204VoteIcon("0~ui_a___seq1_q~0~-~0~0;1~ui_a___seq2_q~1~-~0~0", -1, 1, true)
     check("d: a cleared vote: no icon", ui[1].arr[8] == "" and ui[1].arr[3] == "")
+    -- Decigroschen price scaling: GUIModule SetDialogSequences multiplies row+0x1C by 0.1f before pushing to Flash SequenceList.
+    ui = {}
+    KCD2MP.W203.cam.listening = { starter = "1", cid = "233", anchor = "ttkc_barbora", hidden = {} }
+    KCD2MP_W204Options(1, 233, 3, "0~ui_train_1~0~money~0~750;1~ui_train_2~0~money~0~1255;2~=Leave~0~-~0~0")
+    local seqArr = nil
+    for _, ev in ipairs(ui) do if ev.fn == "SetArray:SequenceList" then seqArr = ev.arr end end
+    check("d: listener options scale decigroschen prices by 0.1 (750->75, 1255->125.5, 0->0)",
+          seqArr ~= nil and seqArr[5] == 75 and seqArr[10] == 125.5 and seqArr[15] == 0,
+          seqArr and table.concat({ tostring(seqArr[5]), tostring(seqArr[10]), tostring(seqArr[15]) }, "/"))
+    ui = {}
+    KCD2MP_W204VoteIcon("0~ui_train_1~0~money~0~750;1~=Leave~0~-~0~0", 0, 0, true)
+    check("d: starter vote re-flush also scales decigroschen prices by 0.1 (750->75)",
+          ui[1] and ui[1].fn == "SetArray:SequenceList" and ui[1].arr[5] == 75 and ui[1].arr[10] == 0,
+          ui[1] and ui[1].arr and tostring(ui[1].arr[5]))
     check("d: no Lua errors", #ERRS == 0, ERRS[1])
 end
 
