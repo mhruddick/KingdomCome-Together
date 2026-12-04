@@ -18,3 +18,4 @@ Tracking folder for our four co-op campaign milestones on `KingdomCome-Together`
 | 1 | **M2: Shared World Chests, Corpse Stack/Put Sync & Loose World Pickups** | [m2-shared-world-loot-and-chests.md](m2-shared-world-loot-and-chests.md) | `feat/m2-shared-world-loot` | Merged (PR #3) |
 | 2 | **M3: Independent Horse Ownership, Saddlebags, Tack & Whistle** | [m3-independent-horses.md](m3-independent-horses.md) | `feat/m3-independent-horses` | Merged (PR #4) |
 | 2 | **M4: Independent/Shared Reputation, Individual Crime Persistence & Shared Bathhouse** | [m4-reputation-crime-bathhouse.md](m4-reputation-crime-bathhouse.md) | `feat/m4-reputation-crime-bathhouse` | Merged (PR #5) |
+| 3 | **M5: Fast Join Handshake & Parallel Co-Launch** | [m5-fast-join-and-parallel-colaunch.md](m5-fast-join-and-parallel-colaunch.md) | *(not started)* | Proposed |
