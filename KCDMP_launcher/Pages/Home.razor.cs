@@ -594,7 +594,9 @@ namespace KCDMP_launcher.Pages
         /// second injector run against the same game process is a no-op. The
         /// only way back from a failed verification is a fresh game launch.
         /// </summary>
-        private async Task ConnectToGame()
+        private Task ConnectToGame() => ConnectToGame(bypassGate: false);
+
+        private async Task ConnectToGame(bool bypassGate)
         {
             if (pendingGameProcess == null || pendingServer == null || pendingDllPath == null)
             {
@@ -608,8 +610,10 @@ namespace KCDMP_launcher.Pages
                 return;
             }
 
-            // WO-154: the button is disabled while the gate is closed; a click that still arrives is not acted on.
-            if (!ConnectEnabled)
+            // WO-154: the button is disabled while the gate is closed; a click that still arrives is not acted on
+            // (M5 Phase A: pre-warm / pre-connect from the armed main menu passes bypassGate=true because --role
+            // host|joiner keeps authority and session announcements safe at the menu).
+            if (!bypassGate && !ConnectEnabled)
             {
                 Log.Information("MP-LAUNCH CONNECT not taken: {Reason}", connectGateReason);
                 return;

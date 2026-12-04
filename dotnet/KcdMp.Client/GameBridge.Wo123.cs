@@ -46,8 +46,8 @@ public partial class GameBridge
     private const int JoinAckTimeoutS = 20;        // no ack progress for this long mid-transfer: abort
     private const int JoinDoneTimeoutS = 30;       // after the last ack, the joiner's hash + verify
     private const int JoinLuaReplyTimeoutMs = 6000;
-    /// <summary>After Gameplay started, the agent's post-load work (the clock's reload check, the WO-102 resync) settles first.</summary>
-    private const int JoinSettleAfterLoadS = 10;
+    /// <summary>After Gameplay started, the agent's post-load work (the clock's reload check, the WO-102 resync) settles first (M5 Phase A: trimmed 10 s -> 3 s).</summary>
+    private const int JoinSettleAfterLoadS = 3;
 
     private volatile int _joinTimeoutS = JoinTimeoutDefaultS;
     private DateTime _wo123GameplayStartedUtc = DateTime.MinValue;

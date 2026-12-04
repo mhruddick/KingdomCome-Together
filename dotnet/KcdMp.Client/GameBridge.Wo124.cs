@@ -152,7 +152,7 @@ public partial class GameBridge
         _modeBroadcastUtc = DateTime.MinValue;
         _hostModeKnown = false;
         _autoRequests = 0;
-        _autoNextUtc = DateTime.UtcNow.AddSeconds(2);
+        _autoNextUtc = DateTime.UtcNow.AddMilliseconds(250);
         _needsMenuTold = false;
         _gameQuitting = false;
         _ = ExecLuaAsync("if KCD2MP_Wo124CfgEmit then KCD2MP_Wo124CfgEmit() end");
@@ -175,7 +175,7 @@ public partial class GameBridge
     {
         while (!ct.IsCancellationRequested)
         {
-            try { await Task.Delay(1000, ct); } catch { return; }
+            try { await Task.Delay(250, ct); } catch { return; }
             try
             {
                 if (!_combatRoleApplied) continue;
@@ -196,6 +196,9 @@ public partial class GameBridge
 
     private async Task Wo124HostModeTickAsync()
     {
+        // M5 Phase A: a pre-warmed host agent at the main menu (or loading its first save)
+        // must not announce shared-world session mode until a world is actually loaded.
+        if (_where is GameWhere.Menu or GameWhere.Loading) return;
         // Dormant: a host that never ran a shared world says nothing (peers then
         // keep their own toggle, as before WO-124); once it has, it keeps saying
         // which mode it runs, so a flip back to separate reaches every joiner.
@@ -237,8 +240,11 @@ public partial class GameBridge
         _hostSharedWorld = on;
         _hostModeKnown = true;
         _hostModeFrom = src;
+        bool seedWasKnown = _peerSeedKnown;
         if (on) Wo125OnSessionIdentity(joinId, arg);
+        if (on && !seedWasKnown && _peerSeedKnown) _autoNextUtc = DateTime.UtcNow;
         if (!changed) return;
+        if (on) _autoNextUtc = DateTime.UtcNow;   // M5 Phase A: a waiting joiner asks immediately once the host announces its world
         Console.WriteLine($"MP-JOIN joiner: the host (ghost {src}) runs {(on ? "a SHARED WORLD" : "separate worlds")} -- this machine follows (local mp_shared_world={On(_sharedWorld)} ignored while connected)");
         _ = ExecLuaAsync($"if KCD2MP_Wo124SessionMode then KCD2MP_Wo124SessionMode({(on ? "true" : "false")}) end");
         if (!on)
@@ -317,7 +323,9 @@ public partial class GameBridge
         _where = GameWhere.Menu;
         Wo206LoadSettled();   // WO-206 E
         W160WorldGone();
-        _autoNextUtc = DateTime.UtcNow.AddSeconds(3);
+        _autoNextUtc = config.ExplicitRole == ClientConfig.ClientRole.Joiner
+            ? DateTime.UtcNow.AddMilliseconds(250)
+            : DateTime.UtcNow.AddSeconds(3);
         if (_gameQuitting)
         {
             // A new game process (the last one quit): a fresh start for the automatic join.
@@ -346,6 +354,19 @@ public partial class GameBridge
         Wo206LoadSettled();         // WO-206 E: the next load bumps the world epoch again
         Wo151OnGameplayStarted();   // WO-151 3.7: the weather applied memory goes; a joiner re-applies the host's
         Wo125HostOnGameplayStarted();
+        if (_combatRoleApplied && _isDamageAuthority && !alreadyInWorld)
+        {
+            // M5 Phase A: a pre-warmed host transitioning from Menu/Loading into World re-arms its
+            // Lua loops and announces its world immediately instead of waiting for ReArmInterpInterval.
+            _modeTold.Clear();
+            _ = ExecLuaAsync("if KCD2MP_SetHitSensor then KCD2MP_SetHitSensor(true) end");
+            _ = ExecLuaAsync("if KCD2MP_StartInterp then KCD2MP_StartInterp() end");
+            _ = ExecLuaAsync($"if KCD2MP_StartEmitter then KCD2MP_StartEmitter({config.EmitIntervalMs}) end");
+            _ = ExecLuaAsync("if KCD2MP_StartNpcSync and KCD2MP.npcSync and KCD2MP.npcSync.enabled then KCD2MP_StartNpcSync() end");
+            _ = ExecLuaAsync("if KCD2MP_StartItemSync then KCD2MP_StartItemSync() end");
+            _ = Wo133TickAsync();
+            _ = Wo176PushConfigAsync();
+        }
         if (_ownLoadExpected) { _ownLoadExpected = false; _leaveInProgress = false; Console.WriteLine("MP-JOIN joiner: back in this player's own world (Gameplay started)"); Wo211AfterHomeLoad(); }
         if (_jj is { } j && j.GameplayStarted is { } t) { j.GameplayUtc = DateTime.UtcNow; t.TrySetResult(true); }
     }
@@ -355,7 +376,13 @@ public partial class GameBridge
     private async Task Wo124JoinerTickAsync()
     {
         if (_w207LinkRejoin) Wo207LinkRejoinTrace();   // WO-207 C.4: which gate holds a link-cut rejoin (every 20 s)
-        if (!_hostModeKnown || !_hostSharedWorld) return;
+        if (!_hostModeKnown)
+        {
+            if (config.ExplicitRole == ClientConfig.ClientRole.Joiner && _where == GameWhere.Menu && _joinUiState == "idle")
+                SetJoinUi("waiting", "Waiting for your host...");
+            return;
+        }
+        if (!_hostSharedWorld) return;
         if (_jj is not null || _joinRx is not null || _joinOutId != 0 || _gameQuitting) return;
         // WO-125: nothing is asked while this game is leaving a world (its own load not yet in). Observed
         // before this gate: a join asked during the leave's 4 s notice raced the leave's own load, and the

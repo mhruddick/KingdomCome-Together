@@ -35,7 +35,8 @@ public partial class GameBridge
     private bool Wo127ClaimsHost()
     {
         bool claim;
-        if (config.IsHosting) claim = true;
+        if (config.ExplicitRole == ClientConfig.ClientRole.Joiner) { _hostClaimLatched = false; claim = false; }
+        else if (config.IsHosting || config.ExplicitRole == ClientConfig.ClientRole.Host) claim = true;
         else if (!_sharedWorld || _joinedWorld || _jj is not null || Wo144HostHeard()) { _hostClaimLatched = false; claim = false; }
         else
         {

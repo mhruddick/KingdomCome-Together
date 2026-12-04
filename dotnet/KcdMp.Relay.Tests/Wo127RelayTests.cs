@@ -215,4 +215,51 @@ public class Wo127RelayTests : IClassFixture<RelayFixture>
         Assert.True(await RoleBecomesAsync(t => b.ReadUntilAsync(Protocol.CombatRole, t), true));
         Assert.True(await RoleBecomesAsync(t => a.ReadUntilAsync(Protocol.CombatRole, t), false));
     }
+
+    [Fact]
+    public async Task A_declared_joiner_connecting_first_is_never_promoted_to_authority()
+    {
+        await WaitNoClientsAsync();
+        // M5 Phase A: joiner connects BEFORE the host and declares LinkFlagRoleJoiner via LinkHelloUp.
+        await using var joiner = await SteamShapedPeer.ConnectAsync(_relay.Services, "early-joiner");
+        await joiner.SendRawAsync(Protocol.BuildLinkHelloUp(Protocol.LinkCapsAll, Protocol.LinkFlagRoleJoiner));
+        Assert.True(await RoleBecomesAsync(t => joiner.ReadUntilAsync(Protocol.CombatRole, t), false));
+        Assert.Null(Clients.DamageAuthority);
+        Assert.False(Clients.HasHostConnected());
+
+        // Even a bogus host-claim Position bit from a declared joiner is ignored.
+        await joiner.SendRawAsync(Position(claim: true));
+        await Task.Delay(100);
+        Assert.Null(Clients.DamageAuthority);
+        Assert.False(Clients.HasHostConnected());
+
+        // Connection test still says host=0 while only the declared joiner is waiting.
+        var (probe, type, payload) = await Peer.ConnectRawAsync(_relay.TcpPort, "connection-test", Protocol.ConnectionTestRelease, Protocol.Version);
+        await using (probe)
+        {
+            Assert.Equal(Protocol.ReleaseVersionMismatch, type);
+            var r = ConnectionTestReply.Decode(payload);
+            Assert.False(r.HostConnected);
+            Assert.Equal(1, r.Ready);
+        }
+
+        // Now the host connects (even non-loopback, with LinkFlagRoleHost): it immediately wins authority.
+        await using var host = await SteamShapedPeer.ConnectAsync(_relay.Services, "late-host");
+        await host.SendRawAsync(Protocol.BuildLinkHelloUp(Protocol.LinkCapsAll, Protocol.LinkFlagRoleHost));
+        Assert.True(await RoleBecomesAsync(t => host.ReadUntilAsync(Protocol.CombatRole, t), true));
+        Assert.True(await RoleBecomesAsync(t => joiner.ReadUntilAsync(Protocol.CombatRole, t), false));
+        Assert.Equal(host.Id, Clients.DamageAuthority?.Id);
+        Assert.True(Clients.HasHostConnected());
+    }
+
+    [Fact]
+    public async Task A_loopback_declared_joiner_does_not_count_as_host()
+    {
+        await WaitNoClientsAsync();
+        await using var localJoiner = await Peer.ConnectAsync(_relay.TcpPort, "loopback-joiner");
+        await localJoiner.SendRawAsync(Protocol.BuildLinkHelloUp(Protocol.LinkCapsAll, Protocol.LinkFlagRoleJoiner));
+        Assert.True(await RoleBecomesAsync(t => localJoiner.ReadUntilAsync(Protocol.CombatRole, t), false));
+        Assert.Null(Clients.DamageAuthority);
+        Assert.False(Clients.HasHostConnected());
+    }
 }

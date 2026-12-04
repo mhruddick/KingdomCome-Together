@@ -224,6 +224,9 @@ public sealed class ClientConfig
     /// </summary>
     public string DiscordLargeImageKey { get; set; } = "kcd_mp_color_2";
 
+    /// <summary>M5 Phase A: explicit role passed via --role host|joiner (Auto = legacy/unspecified).</summary>
+    public enum ClientRole { Auto, Host, Joiner }
+
     /// <summary>
     /// WO-50: set by the launcher (--hosting) when it also started the relay
     /// this agent is connecting to, so Discord can show "Hosting" instead of
@@ -231,6 +234,10 @@ public sealed class ClientConfig
     /// address looks identical to a joiner pointed at the same address.
     /// </summary>
     public bool IsHosting { get; set; } = false;
+
+    /// <summary>M5 Phase A: explicit client role (--role host|joiner), sent in LinkHelloUp so a pre-connected joiner is never promoted to host authority.</summary>
+    [JsonIgnore]
+    public ClientRole ExplicitRole { get; set; } = ClientRole.Auto;
 
     /// <summary>
     /// WO-127: the host's Steam join code (launcher: Join, "Through Steam").
@@ -418,6 +425,12 @@ public sealed class ClientConfig
                         break;
                     case "--hosting":
                         IsHosting = true;
+                        break;
+                    case "--role" when value is not null:   // M5 Phase A
+                        if (value.Equals("host", StringComparison.OrdinalIgnoreCase)) { ExplicitRole = ClientRole.Host; IsHosting = true; }
+                        else if (value.Equals("joiner", StringComparison.OrdinalIgnoreCase)) { ExplicitRole = ClientRole.Joiner; IsHosting = false; }
+                        else Console.WriteLine($"[config] --role '{value}' is unknown (expected host|joiner), keeping {ExplicitRole}");
+                        i++;
                         break;
                     case "--steam" when value is not null:   // WO-127
                         SteamCode = value;

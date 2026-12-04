@@ -1400,7 +1400,7 @@ public partial class GameBridge(ClientConfig config)
                 _startedAtMenu = true;
                 return;
             }
-            await Task.Delay(3000, ct).ContinueWith(_ => { });
+            await Task.Delay(250, ct).ContinueWith(_ => { });
         }
     }
 
@@ -4587,6 +4587,13 @@ public partial class GameBridge(ClientConfig config)
     /// </summary>
     private async Task ApplyCombatRoleAsync(bool isAuthority, CancellationToken ct)
     {
+        // M5 Phase A: a declared joiner (--role joiner) never accepts a transient
+        // pre-LinkHello authority grant while waiting for the host to connect.
+        if (config.ExplicitRole == ClientConfig.ClientRole.Joiner && isAuthority)
+        {
+            Console.WriteLine("[role] ignoring transient authority grant while --role joiner is set (waiting for host)");
+            isAuthority = false;
+        }
         // WO-118: the FIRST role of a connection is always pushed. A fresh agent
         // starts at _isDamageAuthority == false, so a first "not the authority"
         // used to be a no-op here -- and the game's Lua kept whatever an earlier

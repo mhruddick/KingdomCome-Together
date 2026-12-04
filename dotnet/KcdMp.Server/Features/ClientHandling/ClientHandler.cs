@@ -292,10 +292,15 @@ public class ClientHandler
 	private ClientSession? PickAuthority(out string reason)
 	{
 		var claimants = new List<ClientSession>();
+		var eligible = new List<ClientSession>();
 		foreach (var c in _clients)
-			if (c.IsReady && c.ClaimsHost) claimants.Add(c);
+		{
+			if (!c.IsReady || c.DeclaredJoiner) continue;
+			eligible.Add(c);
+			if (c.ClaimsHost) claimants.Add(c);
+		}
 		if (claimants.Count == 1) { reason = "declared-host"; return claimants[0]; }
-		var pool = claimants.Count > 1 ? claimants : _clients.Where(c => c.IsReady);
+		var pool = claimants.Count > 1 ? claimants : eligible;
 		string prefix = claimants.Count > 1 ? "declared-host+" : "";
 
 		ClientSession? loop = null; int loopN = 0;
@@ -313,12 +318,12 @@ public class ClientHandler
 	/// <summary>
 	/// WO-127: the connection test's "is the host's game here": a ready client
 	/// that claims the host, or the relay-local one (a pre-WO-127 host agent
-	/// never claims).
+	/// never claims). Declared joiners (M5 Phase A) never count as the host.
 	/// </summary>
 	public bool HasHostConnected()
 	{
 		lock (_lock)
-			return _clients.Any(c => c.IsReady && (c.ClaimsHost || c.IsLoopback));
+			return _clients.Any(c => c.IsReady && !c.DeclaredJoiner && (c.ClaimsHost || c.IsLoopback));
 	}
 
 	// WO-127: the last release a joiner was refused for, for the host's launcher

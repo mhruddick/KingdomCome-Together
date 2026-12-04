@@ -2,10 +2,13 @@
 // GPLv3 section 7 additional terms: NOTICE. This project's own code only; Kingdom Come: Deliverance II and its
 // content belong to Warhorse Studios and PLAION. Unofficial, free, not affiliated with or endorsed by them.
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net.Sockets;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using KCDMP_launcher.Components.Shared;
@@ -304,10 +307,24 @@ namespace KCDMP_launcher.Pages
 
         private async Task JoinerGateLoopAsync(ServerInfo server, CancellationToken ct)
         {
+            // M5 Phase A: on direct TCP (LAN), probe the relay directly in-process (~2 ms, zero subprocess spawn)
+            // every 1.5 s instead of launching KcdMpClient.exe --test-connection every 8 s. On Steam, keep the
+            // agent helper (Steam P2P lives in KcdMpClient) at a brisker 6 s cadence.
+            if (server.SteamCode is null)
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    var answer = await ProbeTcpHostReadyAsync(server.Ip, server.Port, ct);
+                    if (ct.IsCancellationRequested) break;
+                    var v = ConnectGateRule.ForJoiner(answer);
+                    await SetGateAsync(v, $"host {answer.ToString().ToLowerInvariant()}", ct);
+                    if (v.Open) break;
+                    try { await Task.Delay(1500, ct); } catch (OperationCanceledException) { break; }
+                }
+                return;
+            }
             string agent = ResolveAgainstLauncher(settings.AgentPath);
-            string args = server.SteamCode is null
-                ? $"--test-connection --host {server.Ip} --port {server.Port}"
-                : $"--test-connection --steam \"{server.SteamCode}\" --steam-app {settings.SteamAppId}{SteamGameArg}";
+            string args = $"--test-connection --steam \"{server.SteamCode}\" --steam-app {settings.SteamAppId}{SteamGameArg}";
             while (!ct.IsCancellationRequested)
             {
                 TestConnectionData? r = null;
@@ -318,7 +335,64 @@ namespace KCDMP_launcher.Pages
                 var v = ConnectGateRule.ForJoiner(answer);
                 await SetGateAsync(v, $"host {answer.ToString().ToLowerInvariant()}", ct);
                 if (v.Open) break;   // the host is in (or the relay cannot say): CONNECT stays open
-                try { await Task.Delay(server.SteamCode is null ? 8000 : 12000, ct); } catch (OperationCanceledException) { break; }
+                try { await Task.Delay(6000, ct); } catch (OperationCanceledException) { break; }
+            }
+        }
+
+        private static async Task<HostAnswer> ProbeTcpHostReadyAsync(string host, int port, CancellationToken ct)
+        {
+            try
+            {
+                using var tcp = new TcpClient { NoDelay = true };
+                using var tcts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                tcts.CancelAfter(TimeSpan.FromSeconds(3));
+                await tcp.ConnectAsync(host, port, tcts.Token);
+                using var stream = tcp.GetStream();
+
+                // Same wire frame as RelayConnector.BuildHandshake("connection-test", Protocol.ConnectionTestRelease).
+                byte[] nameBytes = Encoding.UTF8.GetBytes("connection-test");
+                byte[] relBytes = Encoding.UTF8.GetBytes(Protocol.ConnectionTestRelease);
+                int payloadLen = 2 + nameBytes.Length + relBytes.Length;
+                var frame = new byte[3 + payloadLen];
+                frame[0] = Protocol.Handshake;
+                BinaryPrimitives.WriteUInt16LittleEndian(frame.AsSpan(1), (ushort)payloadLen);
+                frame[3] = Protocol.Version;
+                frame[4] = (byte)nameBytes.Length;
+                nameBytes.CopyTo(frame, 5);
+                relBytes.CopyTo(frame, 5 + nameBytes.Length);
+                await stream.WriteAsync(frame, tcts.Token);
+
+                var hdr = new byte[3];
+                await ReadExactAsync(stream, hdr, tcts.Token);
+                byte replyType = hdr[0];
+                int replyLen = BinaryPrimitives.ReadUInt16LittleEndian(hdr.AsSpan(1));
+                if (replyLen > 4096) return HostAnswer.Unknown;
+                var body = new byte[replyLen];
+                if (replyLen > 0) await ReadExactAsync(stream, body, tcts.Token);
+
+                if (replyType == Protocol.ReleaseVersionMismatch)
+                {
+                    var dec = ConnectionTestReply.Decode(body);
+                    return ConnectGateRule.FromTest(true, "", dec.HasDetail ? dec.HostConnected : null);
+                }
+                return HostAnswer.Unknown;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return HostAnswer.Pending; }
+            catch (Exception ex)
+            {
+                Log.Debug("MP-LAUNCH connect gate: TCP host probe did not answer ({Kind})", ex.GetType().Name);
+                return HostAnswer.Unknown;
+            }
+        }
+
+        private static async Task ReadExactAsync(Stream stream, byte[] buf, CancellationToken ct)
+        {
+            int off = 0;
+            while (off < buf.Length)
+            {
+                int n = await stream.ReadAsync(buf.AsMemory(off, buf.Length - off), ct);
+                if (n <= 0) throw new EndOfStreamException();
+                off += n;
             }
         }
 

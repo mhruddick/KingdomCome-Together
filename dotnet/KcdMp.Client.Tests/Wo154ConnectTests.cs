@@ -36,6 +36,28 @@ public class Wo154ConnectTests : IDisposable
     }
 
     [Fact]
+    public void LinkHelloUp_carries_optional_role_flags_and_ClientConfig_parses_role_arg()
+    {
+        var legacy = KcdMp.Wire.Protocol.BuildLinkHelloUp(KcdMp.Wire.Protocol.LinkCapsAll);
+        Assert.True(KcdMp.Wire.Protocol.TryParseLinkHelloUp(legacy.AsSpan(3), out byte v0, out ushort c0, out byte f0));
+        Assert.Equal((KcdMp.Wire.Protocol.LinkVersion, KcdMp.Wire.Protocol.LinkCapsAll, (byte)0), (v0, c0, f0));
+
+        var joinerPkt = KcdMp.Wire.Protocol.BuildLinkHelloUp(KcdMp.Wire.Protocol.LinkCapsAll, KcdMp.Wire.Protocol.LinkFlagRoleJoiner);
+        Assert.True(KcdMp.Wire.Protocol.TryParseLinkHelloUp(joinerPkt.AsSpan(3), out _, out _, out byte fj));
+        Assert.Equal(KcdMp.Wire.Protocol.LinkFlagRoleJoiner, fj);
+
+        var cfgJoin = new ClientConfig();
+        cfgJoin.ApplyCommandLine(["--role", "joiner"]);
+        Assert.Equal(ClientConfig.ClientRole.Joiner, cfgJoin.ExplicitRole);
+        Assert.False(cfgJoin.IsHosting);
+
+        var cfgHost = new ClientConfig();
+        cfgHost.ApplyCommandLine(["--role", "host"]);
+        Assert.Equal(ClientConfig.ClientRole.Host, cfgHost.ExplicitRole);
+        Assert.True(cfgHost.IsHosting);
+    }
+
+    [Fact]
     public void A_log_that_cannot_be_read_never_leaves_a_dead_button()
     {
         Assert.Equal(new GateView(false, ConnectGateRule.LoadSaveFirst), ConnectGateRule.ForHost(GameStage.Starting, double.NaN, false, 10, 10));

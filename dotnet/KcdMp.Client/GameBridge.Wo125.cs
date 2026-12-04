@@ -221,13 +221,17 @@ public partial class GameBridge
     /// <summary>"Loading saved game '...'" on the host: its world is about to change.</summary>
     private void Wo125HostOnLoadAccepted(string display)
     {
-        if (!(_combatRoleApplied && _isDamageAuthority && _sharedWorld && _modeEverShared)) return;
+        if (!(_combatRoleApplied && _isDamageAuthority && _sharedWorld)) return;
         _w125PreloadedHandled = display;
         if (ResolveSavesDirForJoin() is string saves)
         {
             var m = Regex.Match(display, @"^playline([0-4])/([A-Za-z0-9_]+\.whs)$", RegexOptions.IgnoreCase);
             if (m.Success) Wo125HostIdentify(Path.Combine(saves, $"playline{m.Groups[1].Value}", m.Groups[2].Value), loaded: true, "loaded");
         }
+        // M5 Phase A: on a pre-warmed host's first load from the main menu (_modeEverShared is false),
+        // identify the save above so the seed/stores are ready at Gameplay started, without sending a
+        // mid-session "host is reloading" notice to waiting joiners.
+        if (!_modeEverShared) return;
         _hostLoadAnnounced = true;
         Wo201HostLoadStart();   // WO-201 B15
         var peers = LivePartners();   // WO-144: the relay's connections, never a stale name

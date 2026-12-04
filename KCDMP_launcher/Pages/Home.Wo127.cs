@@ -294,7 +294,7 @@ namespace KCDMP_launcher.Pages
             var agentArgs = target +
                 " " + VoiceSetting.AgentFlag(settings.VoiceChatOn) +
                 " " + KeepAwakeSetting.AgentFlag(settings.KeepGameRunningInBackground) +   // WO-207 C.2
-                (isHosting ? " --hosting" : "");
+                (isHosting ? " --hosting --role host" : " --role joiner");   // M5 Phase A: explicit role so pre-connected joiner is never promoted to host authority
 
             var agentStartInfo = new ProcessStartInfo
             {

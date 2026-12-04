@@ -95,7 +95,7 @@ public class ClientSession
 
     private void OnLinkHello(byte[] hello)
     {
-        Protocol.TryParseLinkHello(hello, out byte version, out ushort caps, out _, out _);
+        Protocol.TryParseLinkHelloUp(hello, out byte version, out ushort caps, out byte flags);
         ushort both = (ushort)(caps & RelayLinkCaps);
         var path = _conn.Path;
         byte transport = _conn.Steam is not null ? Protocol.LinkTransportSteam : path is { Transport: "shaped" } ? Protocol.LinkTransportShaped : Protocol.LinkTransportTcp;
@@ -109,9 +109,23 @@ public class ClientSession
             _compact = enc;
             _writer.Transform = f => f.Length > 0 && f[0] == Protocol.NpcStateDown ? enc.Encode(f) : f;
         }
-        _logger.Information("MP-LINK hello client={Id} version={Version} asked=0x{Asked:X4} both=0x{Both:X4} transport={Transport} rate={Rate}",
-            Id, version, caps, both, Protocol.LinkTransportName(transport), rate);
+        bool roleChanged = false;
+        if ((flags & Protocol.LinkFlagRoleJoiner) != 0)
+        {
+            if (!DeclaredJoiner || ClaimsHost) { DeclaredJoiner = true; ClaimsHost = false; roleChanged = true; }
+        }
+        else if ((flags & Protocol.LinkFlagRoleHost) != 0)
+        {
+            if (!ClaimsHost || DeclaredJoiner) { ClaimsHost = true; DeclaredJoiner = false; roleChanged = true; }
+        }
+        _logger.Information("MP-LINK hello client={Id} version={Version} asked=0x{Asked:X4} both=0x{Both:X4} flags=0x{Flags:X2} transport={Transport} rate={Rate}",
+            Id, version, caps, both, flags, Protocol.LinkTransportName(transport), rate);
         EnqueueRaw(Protocol.BuildLinkHelloDown(both, transport, rate));
+        if (roleChanged)
+        {
+            _logger.Information("MP-LINK role client={Id} name={Name} declared={Role}", Id, Name, DeclaredJoiner ? "joiner" : "host");
+            _broadcastService.BroadcastCombatRole();
+        }
     }
 
     /// <summary>
@@ -140,9 +154,16 @@ public class ClientSession
 
     /// <summary>
     /// WO-127: the client's latest Position carried the HOST CLAIM bit (it runs
-    /// the session). Read by ClientHandler.PickAuthority; see ProtocolWo127.cs.
+    /// the session), or LinkHelloUp carried LinkFlagRoleHost. Read by ClientHandler.PickAuthority.
     /// </summary>
     public bool ClaimsHost { get; private set; }
+
+    /// <summary>
+    /// M5 Phase A: the client's LinkHelloUp carried LinkFlagRoleJoiner -- it is
+    /// explicitly a joiner and must never be promoted to damage/host authority even
+    /// if it connects before the host.
+    /// </summary>
+    public bool DeclaredJoiner { get; private set; }
 
     /// <summary>WO-213 C.2: the client's LinkHello said it sends and takes state the unreliable way (and the relay agreed).</summary>
     public bool LinkUnreliableState { get; internal set; }
@@ -998,7 +1019,7 @@ public class ClientSession
                 // receiver sees exactly what it saw before WO-127.
                 bool claims = (flags & Protocol.PositionFlagHostClaim) != 0;
                 flags = (byte)(flags & ~Protocol.PositionFlagHostClaim);
-                if (claims != ClaimsHost)
+                if (!DeclaredJoiner && claims != ClaimsHost)
                 {
                     ClaimsHost = claims;
                     _logger.Information("MP-HOST-CLAIM '{Name}' (id={Id}, {Transport}) {What} the session host.",

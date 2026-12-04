@@ -261,7 +261,15 @@ public partial class GameBridge
             catch (Exception ex) { Console.WriteLine($"MP-LINK steam-config not applied: {ex.GetType().Name}: {ex.Message}"); }
         }
         else if (link.Steam is not null) Console.WriteLine("MP-LINK steam-config left at Steam's own (the twin: steam_cfg off)");
-        if (W213Switch.TwinOff("link_sched")) { Console.WriteLine("MP-LINK scheduler OFF (the twin: link_sched) -- every frame written in order as before"); return; }
+        byte roleFlags = config.ExplicitRole == ClientConfig.ClientRole.Joiner ? Protocol.LinkFlagRoleJoiner
+            : (config.ExplicitRole == ClientConfig.ClientRole.Host || config.IsHosting) ? Protocol.LinkFlagRoleHost
+            : (byte)0;
+        if (W213Switch.TwinOff("link_sched"))
+        {
+            Console.WriteLine("MP-LINK scheduler OFF (the twin: link_sched) -- every frame written in order as before");
+            if (roleFlags != 0) _ = WritePacketAsync(stream, Protocol.BuildLinkHelloUp(0, roleFlags), CancellationToken.None);
+            return;
+        }
         ILinkPath path = link.Steam is { } s2 ? new SteamLinkPath(s2) : new StreamLinkPath(stream);
         var sched = new LinkScheduler(new LinkSchedOptions { Budget = !W213Switch.TwinOff("link_budget") });
         // D.4: this player's own position is the top band; everything else this agent sends is its own few bodies
@@ -277,8 +285,8 @@ public partial class GameBridge
         ushort caps = (ushort)(Protocol.LinkCapLatestWins
                      | (W213Switch.TwinOff("state_unreliable") ? 0 : Protocol.LinkCapUnreliableState)
                      | (W213Switch.TwinOff("npc_compact") ? 0 : Protocol.LinkCapCompactNpc));
-        w.Enqueue(Protocol.BuildLinkHelloUp(caps));
-        Console.WriteLine($"MP-LINK scheduler on (via={path.Transport}, unreliable possible={(path.CanSendUnreliable ? 1 : 0)}); hello sent caps=0x{caps:X4}");
+        w.Enqueue(Protocol.BuildLinkHelloUp(caps, roleFlags));
+        Console.WriteLine($"MP-LINK scheduler on (via={path.Transport}, unreliable possible={(path.CanSendUnreliable ? 1 : 0)}); hello sent caps=0x{caps:X4} flags=0x{roleFlags:X2}");
     }
 
     private void Wo213StopWriter()

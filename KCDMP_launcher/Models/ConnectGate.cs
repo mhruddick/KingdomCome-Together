@@ -45,12 +45,15 @@ namespace KCDMP_launcher.Models
     /// </summary>
     public static class ConnectGateRule
     {
-        public const double SettleS = 10;
+        public const double SettleS = 3;   // M5 Phase A: trimmed 10 s -> 3 s (matches GameBridge.Wo123 JoinSettleAfterLoadS)
         public const double UnreadableOpenAfterS = 45;
 
         public const string LoadSaveFirst = "Load your save first.";
         public const string WorldLoading = "Waiting for your world to finish loading...";
         public const string HostNotReady = "Waiting for your host to be ready...";
+
+        /// <summary>M5 Phase A: host or joiner can safely pre-warm KCDMP.dll + KcdMpClient once the main menu is armed.</summary>
+        public static bool CanPreWarmAtMenu(GameStage stage, bool menuArmed) => menuArmed && stage == GameStage.Menu;
 
         public static GateView ForHost(GameStage stage, double worldSinceS, bool logRead, double sinceGameStartS, double nowS)
         {

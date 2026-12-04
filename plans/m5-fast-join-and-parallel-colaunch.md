@@ -1,6 +1,6 @@
 # Proposal / Plan: Fast Join Handshake & Parallel Co-Launch
 
-- **Status**: Proposed (for future milestone consideration)
+- **Status**: Phase A (Option 1) implemented; Phase B (Option 2) proposed for future milestone
 
 ## Problem & Measured Baseline
 
@@ -100,9 +100,9 @@ When the host picks an existing save (e.g. `playline1/save1019.whs`) from the `W
 ## Phased Implementation Checklist (When Ready)
 
 ### Phase A — Option 1 (Fast Handshake & Pre-Warmed Agents)
-- [ ] **Task A1**: Add explicit `--role host|joiner` handshake hint and guard `ClientHandler` / `BroadcastCombatRole` so a pre-connected joiner is never promoted to host authority; add relay unit tests.
-- [ ] **Task A2**: Replace `JoinerGateLoopAsync`'s 8 s/12 s subprocess loop with pre-connected joiner agent (or lightweight 1–2 s TCP probe fallback for non-`WO-159` flows).
-- [ ] **Task A3**: Pre-warm host `KcdMpClient.exe` at main menu, shorten `WaitForGameAsync` retry cadence (`3000 ms -> 250 ms`), trim `ConnectGateRule.SettleS` (`10 s -> 2–3 s`) and `_autoNextUtc` (`2–3 s -> 250 ms`), and verify zero regressions on mid-session join & rejoin.
+- [x] **Task A1**: Add explicit `--role host|joiner` handshake hint (`LinkHelloUp` flags byte `LinkFlagRoleHost` / `LinkFlagRoleJoiner`) and guard `ClientHandler` / `ClientSession` so a pre-connected joiner is never promoted to host authority; add relay unit tests.
+- [x] **Task A2**: Replace `JoinerGateLoopAsync`'s 8 s subprocess loop on LAN with lightweight 1.5 s in-process TCP probing (6 s on Steam) and pre-connect the joiner agent (`--role joiner`) at the armed main menu as soon as Join Game is clicked.
+- [x] **Task A3**: Pre-warm host `KCDMP.dll` + `KcdMpClient.exe --hosting --role host` at the armed main menu (holding `JoinStateSession` until `Gameplay started` while identifying the save on `Loading saved game`), shorten `WaitForGameAsync` retry cadence (`3000 ms -> 250 ms`), trim `ConnectGateRule.SettleS` / `JoinSettleAfterLoadS` (`10 s -> 3 s`) and `_autoNextUtc` (`2–3 s -> 250 ms`), and verify zero regressions on mid-session join & rejoin.
 
 ### Phase B — Option 2 (Parallel Co-Launch)
 - [ ] **Task B1**: Wire `WO-159` host save selection to pass the chosen `.whs` path to the pre-warmed host agent before issuing `wh_sys_LoadGame`, streaming the existing `.whs` directly to waiting joiners (`co_launch = true`).

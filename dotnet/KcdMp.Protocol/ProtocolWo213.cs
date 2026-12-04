@@ -36,6 +36,9 @@ public static partial class Protocol
     public const ushort LinkCapLatestWins = 0x0001, LinkCapUnreliableState = 0x0002, LinkCapCompactNpc = 0x0004;
     public const ushort LinkCapsAll = LinkCapLatestWins | LinkCapUnreliableState | LinkCapCompactNpc;
 
+    /// <summary>M5 Phase A: LinkHelloUp flags byte -- explicit client role hint (0 = unspecified / legacy).</summary>
+    public const byte LinkFlagRoleHost = 0x01, LinkFlagRoleJoiner = 0x02;
+
     public const byte LinkTransportTcp = 0, LinkTransportSteam = 1, LinkTransportShaped = 2;
 
     /// <summary>E.2: the owner's ask (WO-210 op 140's kind 2): a body's state is late past the hold -- ask the host for it again.</summary>
@@ -44,11 +47,12 @@ public static partial class Protocol
     /// <summary>The DLL's ops (native/KCDMP/wo213.h): 146 Config [bits:4] or [bits:4][7 x u16 bands] -> [bits:4], 147 Status -> text.</summary>
     public const byte Wo213OpConfig = 146, Wo213OpStatus = 147;
 
-    public static byte[] BuildLinkHelloUp(ushort caps)
+    public static byte[] BuildLinkHelloUp(ushort caps, byte flags = 0)
     {
         var p = new byte[3 + LinkHelloUpLen];
         p[0] = LinkHelloUp; p[1] = LinkHelloUpLen; p[3] = LinkVersion;
         p[4] = (byte)caps; p[5] = (byte)(caps >> 8);
+        p[6] = flags;
         return p;
     }
 
@@ -59,6 +63,14 @@ public static partial class Protocol
         p[4] = (byte)caps; p[5] = (byte)(caps >> 8); p[6] = transport;
         BitConverter.TryWriteBytes(p.AsSpan(7), Math.Max(0, rateBytesPerS / 1024));
         return p;
+    }
+
+    public static bool TryParseLinkHelloUp(ReadOnlySpan<byte> payload, out byte version, out ushort caps, out byte flags)
+    {
+        version = 0; caps = 0; flags = 0;
+        if (payload.Length < LinkHelloUpLen) return false;
+        version = payload[0]; caps = (ushort)(payload[1] | payload[2] << 8); flags = payload[3];
+        return true;
     }
 
     public static bool TryParseLinkHello(ReadOnlySpan<byte> payload, out byte version, out ushort caps, out byte transport, out int rateKBps)

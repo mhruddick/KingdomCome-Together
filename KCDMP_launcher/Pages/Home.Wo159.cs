@@ -140,7 +140,7 @@ namespace KCDMP_launcher.Pages
             double nextFind = 0;
             long lastSeq = -1, w175LastSeq = -1;
             string pushed = "";
-            bool loadIssued = false, armedLogged = false, choicePosted = false, menuLoad = false, hostConnectTried = false;
+            bool loadIssued = false, armedLogged = false, choicePosted = false, menuLoad = false, hostConnectTried = false, hostPreWarmTried = false;
             bool recapPending = false, recapSent = false;
             GameStage lastStage = GameStage.Starting;
             DateTime connectedAt = DateTime.MinValue;
@@ -235,7 +235,20 @@ namespace KCDMP_launcher.Pages
                         Log.Information("MP-W159 the prologue's cutscenes {State} ({Min} min, skipping one skips them all)", recapSent ? "started" : "NOT started", MenuTakeoverRule.RecapMinutes);
                     }
 
-                    // the host: CONNECT pressed by the launcher once the world Start Game loaded has settled (no Alt+Tab)
+                    // M5 Phase A (host pre-warm): once the main menu is armed (ticks & console proven live),
+                    // inject KCDMP.dll and start the host agent (--hosting --role host) in the background so
+                    // Tables.pak parses and the relay connection is hot before the world finishes loading.
+                    if (hosting && w159Takeover && !hostPreWarmTried && ConnectGateRule.CanPreWarmAtMenu(stage, armedLogged)
+                        && pendingGameProcess is not null && launchStage == LaunchStage.WaitingForConnect)
+                    {
+                        hostPreWarmTried = true;
+                        Log.Information("MP-W159 host reached armed main menu: pre-warming DLL and host agent (--role host)");
+                        await InvokeAsync(() => ConnectToGame(bypassGate: true));
+                        if (launchStage != LaunchStage.Connected)
+                            Log.Warning("MP-W159 host pre-warm did not complete (stage={Stage}); post-load CONNECT remains available", launchStage);
+                    }
+
+                    // the host: CONNECT pressed by the launcher once the world Start Game loaded has settled (fallback if not pre-warmed)
                     if (w159Takeover && !hostConnectTried && MenuTakeoverRule.HostAutoConnect(hosting, menuLoad, stage,
                             follower?.State.WorldSinceS ?? double.NaN, now, launchStage == LaunchStage.WaitingForConnect, ConnectEnabled))
                     {
@@ -245,12 +258,18 @@ namespace KCDMP_launcher.Pages
                         if (launchStage != LaunchStage.Connected) await console.LuaAsync(MenuTakeoverRule.HudLine(MenuTakeoverRule.ConnectFailedText));
                     }
 
-                    // the joiner: CONNECT as soon as the host is ready (the WO-154 gate), then the first-join answer
-                    if (!hosting && w159Takeover && w159JoinState == "waiting" && launchStage == LaunchStage.WaitingForConnect && ConnectEnabled)
+                    // M5 Phase A (joiner pre-connect): once the joiner clicks Join Game at the armed main menu,
+                    // inject KCDMP.dll and start KcdMpClient.exe --role joiner immediately instead of waiting on
+                    // JoinerGateLoopAsync. The relay never promotes a declared joiner to host authority, and the
+                    // pre-connected agent begins joining as soon as the host announces its loaded world.
+                    if (!hosting && w159Takeover && w159JoinState == "waiting" && launchStage == LaunchStage.WaitingForConnect
+                        && pendingGameProcess is not null && (ConnectEnabled || ConnectGateRule.CanPreWarmAtMenu(stage, armedLogged)))
                     {
+                        bool preConnect = !ConnectEnabled;
                         w159JoinState = "joining";
-                        Log.Information("MP-W159 the host is ready: CONNECT for the menu's Join ({Choice})", w159JoinChoice);
-                        await InvokeAsync(ConnectToGame);
+                        Log.Information("MP-W159 {Why}: CONNECT for the menu's Join ({Choice})",
+                            preConnect ? "pre-connecting joiner at main menu (--role joiner)" : "the host is ready", w159JoinChoice);
+                        await InvokeAsync(() => ConnectToGame(bypassGate: preConnect));
                         if (launchStage != LaunchStage.Connected) await console.LuaAsync(MenuTakeoverRule.HudLine(MenuTakeoverRule.ConnectFailedText));
                         connectedAt = DateTime.UtcNow;
                     }

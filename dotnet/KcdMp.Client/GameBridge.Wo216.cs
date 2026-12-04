@@ -21,8 +21,8 @@ public partial class GameBridge
     private bool _w216NativeToldOld;
     private long _w216RoutePolls, _w216RouteBodiesOut, _w216RouteFramesIn, _w216RouteBodiesIn, _w216RouteUnknown, _w216RouteBad, _w216RouteSkipped;
 
-    /// <summary>B: 0 none, 1 the host, 2 a joiner in the host's world and not in a load (the DLL's census runs only then).</summary>
-    private byte Wo216Role() => W137Host ? (byte)1 : (W137Joiner && !Wo136Holding ? (byte)2 : (byte)0);
+    /// <summary>B: 0 none, 1 the host (in a loaded world), 2 a joiner in the host's world and not in a load (the DLL's census runs only then).</summary>
+    private byte Wo216Role() => W137Host ? (_where is GameWhere.Menu or GameWhere.Loading ? (byte)0 : (byte)1) : (W137Joiner && !Wo136Holding ? (byte)2 : (byte)0);
     internal byte Wo216RoleForTest => Wo216Role();
     internal byte Wo217RoleForTest => Wo217Role();
     internal byte Wo218RoleForTest => Wo218Role();
