@@ -54,6 +54,10 @@ public partial class GameBridge
                 var r = await _combat.Wo163Async(Protocol.Wo221OpTalk, Wo221Rules.TalkBody(on, npc));
                 byte code = r is { Ok: true } rr && rr.Payload.Length >= 1 ? rr.Payload[0] : (byte)0;
                 if (code == 1) Interlocked.Increment(ref _w221TalkHeld); else if (code == 2) Interlocked.Increment(ref _w221TalkReleased);
+                // Impatient Fork (0.65.6.5): mute direct-player trespass reactions BEFORE waking the copy for conversation so a
+                // shopkeeper in a stale-area shop can never hijack E into local self-help/watchTrespass on its first AI tick.
+                if (on) await Wo139SetTalkNoTrespassAsync(true, npc);
+                else _ = Wo139ClearTalkNoTrespassAfterGraceAsync(npc);
                 // the mod wakes the copy only now: its schedule is held before its brain runs again
                 if (on) _ = ExecLuaAsync($"if KCD2MP_W221TalkHeld then KCD2MP_W221TalkHeld(\"{EscapeLua(npc)}\", \"{(code == 1 ? "held" : "not-held")}\") end");
                 if (code is 1 or 2) Console.WriteLine($"MP-W221 joiner: {npc} {(on ? "is in a conversation here -- the mod asks nothing of it meanwhile" : "left its conversation -- the mod's lanes again")}");

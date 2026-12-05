@@ -1085,6 +1085,13 @@ public sealed partial class CombatPipe : IAsyncDisposable
         return r is { } x ? x.Ok : null;
     }
 
+    /// <summary>Impatient Fork (0.65.6.5): op 6 HudVerdict (0=clear/unknown, 1=private show HUD, 2=open/public hide HUD).</summary>
+    public async Task<byte?> Wo139HudVerdictAsync(byte verdict, CancellationToken ct = default)
+    {
+        var r = await Wo139Async(6, [verdict], ct);
+        return r is { Ok: true } x && x.Payload.Length >= 1 ? x.Payload[0] : null;
+    }
+
     // ---- WO-141 (native wo141.h) ---------------------------------------------
 
     /// <summary>One WO-141 op: (ok, reason, payload after the 4-byte head), or null when the DLL did not answer.</summary>

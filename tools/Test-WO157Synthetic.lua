@@ -242,4 +242,76 @@ do
     noErrs("F")
 end
 
+-- (Z) Impatient Fork (0.65.6.5): host trespass verdict event + stuck-rabbit pause guard ---------------------------------------
+do
+    ERRS = {}
+    local MSGS = {}
+    XGenAIModule.MakeTableFromType = function(kind) return { kind = kind } end
+    XGenAIModule.SendMessageToEntityData = function(id, kind, t) MSGS[#MSGS + 1] = { id = id, kind = kind, t = t } end
+
+    -- Z1: KCD2MP_W157HostTrespass emits w157_trespass with open / private / public verdicts
+    local mark = #LOG
+    LABELS = { private = true, publicServiceTrespassOverride = true }
+    check("Z1a: open shop rejected and emits w157_trespass open",
+        KCD2MP_W157HostTrespass(1, 51, P, P) == false and countEvt("w157_trespass", "1 51 open 10.0 20.0 30.0", mark) == 1)
+    LABELS = { private = true }
+    check("Z1b: private house accepted and emits w157_trespass private",
+        KCD2MP_W157HostTrespass(1, 52, P, P) == true and countEvt("w157_trespass", "1 52 private 10.0 20.0 30.0", mark) == 1)
+
+    -- Z2: stuck-rabbit pause guard defers pause, sends crime:forgetCrimesData, then allows pause when clear
+    NOW = 100
+    KCD2MP.w137.joiner = true
+    KCD2MP.wo102.authorityHost = true
+    KCD2MP.wo102.authorityPause = true
+    KCD2MP._npcPaused = {}
+    KCD2MP.npcPuppets = { ttkc_man_11 = { owner = 0 }, ttkc_guard_1 = { owner = 0 } }
+    local keeperCtx = { crime_escalationLevel_confrontingTrespass = true }
+    ENTS["ttkc_man_11"] = {
+        id = 111, this = { id = "wuid:ttkc_man_11" },
+        soul = { HasScriptContext = function(_, c) return keeperCtx[c] == true end },
+    }
+    local guardCtx = { crime_escalationLevel_confrontingTrespass = true }
+    ENTS["ttkc_guard_1"] = {
+        id = 222, this = { id = "wuid:ttkc_guard_1" },
+        soul = { HasScriptContext = function(_, c) return guardCtx[c] == true end },
+    }
+    MSGS = {}; TIMERS = {}; CMDS = {}
+    check("Z2a: copy holding confrontingTrespass is NOT paused and receives crime:forgetCrimesData",
+        KCD2MP_W157CrimePauseHold("ttkc_man_11", "w137-talk-end") == true
+        and #MSGS == 1 and MSGS[1].kind == "crime:forgetCrimesData" and MSGS[1].id == "wuid:ttkc_man_11"
+        and #TIMERS == 1, "msgs=" .. #MSGS .. " timers=" .. #TIMERS)
+    -- Once cleared, pause proceeds cleanly
+    keeperCtx.crime_escalationLevel_confrontingTrespass = false
+    check("Z2b: once confrontingTrespass clears, pause proceeds",
+        KCD2MP_W157CrimePauseHold("ttkc_man_11", "w157-rabbit-retry") == false)
+
+    -- Z3: legitimate host crime stop guard is held awake WITHOUT sending crime:forgetCrimesData
+    MSGS = {}
+    KCD2MP.w139.stopped["ttkc_guard_1"] = true
+    check("Z3: host-ordered crime stop guard is held awake and NEVER forgotten",
+        KCD2MP_W157CrimePauseHold("ttkc_guard_1", "w137-talk-end") == true and #MSGS == 0, "msgs=" .. #MSGS)
+    KCD2MP.w139.stopped["ttkc_guard_1"] = nil
+
+    -- Z4: bounded 6 s give-up so a copy never stays awake forever
+    keeperCtx.crime_escalationLevel_confrontingTrespass = true
+    KCD2MP.w157.rabbitWait = {}
+    NOW = 200
+    check("Z4a: initial hold at t=200", KCD2MP_W157CrimePauseHold("ttkc_man_11", "w137-talk-end") == true)
+    NOW = 207
+    check("Z4b: past 6 s cap gives up and allows pause", KCD2MP_W157CrimePauseHold("ttkc_man_11", "w157-rabbit-retry") == false)
+
+    -- Z5: twin test -- mp_rabbit_guard off does not hold or forget
+    MSGS = {}
+    KCD2MP_W157SetRabbitGuard("off")
+    check("Z5: mp_rabbit_guard off -> returns false immediately and sends no forget",
+        KCD2MP_W157CrimePauseHold("ttkc_man_11", "w137-talk-end") == false and #MSGS == 0)
+    KCD2MP_W157SetRabbitGuard("on")
+
+    -- Z6: all four new console commands are registered
+    check("Z6: new commands registered",
+        CCMDS["mp_trespass_host_hud"] ~= nil and CCMDS["mp_trespass_copy_quiet"] ~= nil
+        and CCMDS["mp_trespass_desync_notice"] ~= nil and CCMDS["mp_rabbit_guard"] ~= nil)
+    noErrs("Z")
+end
+
 OUT = table.concat(RESULTS, "\n")

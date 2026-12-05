@@ -44,4 +44,31 @@ public static class Wo157Rules
         }
         return o;
     }
+
+    // ------------------------------------------------------------ Impatient Fork (0.65.6.5): host-gated trespass HUD + desync area key
+
+    public static string? ParseTrespassVerdict(string? text) => text?.Trim() switch
+    {
+        "private" => "private",
+        "open" => "open",
+        "public" => "public",
+        "unknown" => "unknown",
+        _ => null,
+    };
+
+    /// <summary>Maps a host area verdict to native wo139 kOpHudVerdict: 1 = show (private), 2 = hide (open/public), 0 = unknown/disabled.</summary>
+    public static byte TrespassHudCode(string? verdict, bool hostHudEnabled)
+    {
+        if (!hostHudEnabled) return 0;
+        return verdict switch
+        {
+            "private" => 1,
+            "open" or "public" => 2,
+            _ => 0,
+        };
+    }
+
+    /// <summary>Coarse spatial cell for once-per-shop/area desync notification deduplication.</summary>
+    public static (int CellX, int CellY) DesyncAreaCell(float x, float y, float cellSizeM = 25f) =>
+        ((int)Math.Floor(x / cellSizeM), (int)Math.Floor(y / cellSizeM));
 }

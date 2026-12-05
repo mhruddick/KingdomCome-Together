@@ -44,9 +44,16 @@ std::atomic<bool> g_on{false};
 std::atomic<bool> g_quiet{true};
 std::atomic<uint32_t> c_quieted{0};
 // After 0.45.8: SetTrespassState has a second caller, the HUD's own refresh (it reads the player's level itself and calls it
-// directly, past the listener): live 0.45.8 a joiner walking into a house saw the warning. The implementation is gated too.
+// directly, past the listener): live 0.45.8 a joiner walking into a house saw the warning.
+// Impatient Fork (0.65.6.5): installed as a detour (preserving trampoline g_origSetTrespass) so kOpHudVerdict can push
+// host-confirmed private trespass levels (3/4) to the real KCD2 HUD and clear them when the host says open/public.
+using SetTrespassFn = void(__fastcall*)(void* self, int level);
+SetTrespassFn g_origSetTrespass = nullptr;
 std::atomic<bool> g_implGated{false};
-std::atomic<uint32_t> c_quietedRefresh{0};
+std::atomic<void*> g_hudStates{nullptr};
+std::atomic<uint8_t> g_hostVerdict{0};     // 0=pending/unknown, 1=private (show), 2=open/public (hide)
+std::atomic<bool> g_hudShown{false};       // true when a trespassing level (3/4) was passed/pushed to SetTrespassState
+std::atomic<uint32_t> c_quietedRefresh{0}, c_hudPushed{0}, c_hudCleared{0};
 std::atomic<uint32_t> g_level{0xFF};       // the last level the engine told the HUD (0xFF = none yet)
 std::atomic<uint32_t> g_told{0};           // listener calls
 uint32_t g_sentLevel = 0xFF;               // main thread: the last level sent
@@ -103,27 +110,53 @@ int functions_jumping_to(HMODULE mod, const void* target, const uint8_t** out, i
 }
 
 // rcx = the C_UIHudStates, dl = the new level. The level is always recorded (the detector reports it to the host); the
-// HUD draws it, except a raise on a joiner in a session (WO-157, mp_trespass_hud off = quiet, the default).
-bool __fastcall listener_gate(void* /*self*/, void* a2) {
+// HUD draws it, except a raise on a joiner in a session before the host confirms the area is private (or when host says open/public).
+bool __fastcall listener_gate(void* self, void* a2) {
+    if (self) g_hudStates.store(self, std::memory_order_relaxed);
     const uint32_t lv = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a2) & 0xFF);
-    g_level.store(lv, std::memory_order_relaxed);
+    const uint32_t prev = g_level.exchange(lv, std::memory_order_relaxed);
     g_told.fetch_add(1, std::memory_order_relaxed);
-    if (lv != 0 && g_on.load(std::memory_order_relaxed) && g_quiet.load(std::memory_order_relaxed)) {
+    if (!wo139rules::is_trespassing(lv)) {
+        g_hostVerdict.store(0, std::memory_order_relaxed);
+        g_hudShown.store(false, std::memory_order_relaxed);
+        return false;
+    }
+    if (!wo139rules::is_trespassing(prev)) {
+        g_hostVerdict.store(0, std::memory_order_relaxed);   // new trespass entry: wait for host verdict before showing
+    }
+    if (wo139rules::should_suppress_trespass_hud(lv, g_on.load(std::memory_order_relaxed), g_quiet.load(std::memory_order_relaxed),
+                                                 g_hostVerdict.load(std::memory_order_relaxed))) {
         c_quieted.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
+    g_hudShown.store(true, std::memory_order_relaxed);
     return false;
 }
 
-// rcx = the C_UIHudStates, edx = the level the HUD is set to (the game maps 1/2 to 0: only 3+ draws). Every path to the
-// HUD ends here; the listener's own calls arrive only when the listener passed them. A raise on a joiner is not drawn.
-bool __fastcall impl_gate(void* /*self*/, void* a2) {
-    const uint32_t lv = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a2) & 0xFF);
-    if (lv != 0 && g_on.load(std::memory_order_relaxed) && g_quiet.load(std::memory_order_relaxed)) {
-        c_quietedRefresh.fetch_add(1, std::memory_order_relaxed);
-        return true;
+// rcx = the C_UIHudStates, edx = the level the HUD is set to (the listener maps 1/2 to 0: only 3+ draws). Every path to the
+// HUD ends here. Detoured (0.65.6.5) so kOpHudVerdict can push host-confirmed trespass levels directly through g_origSetTrespass.
+void __fastcall impl_detour(void* self, int lv) {
+    if (self) g_hudStates.store(self, std::memory_order_relaxed);
+    if (!g_origSetTrespass) return;
+    const uint32_t ulv = lv < 0 ? 0u : static_cast<uint32_t>(lv);
+    if (!wo139rules::is_trespassing(ulv)) {
+        g_hudShown.store(false, std::memory_order_relaxed);
+        g_origSetTrespass(self, lv);
+        return;
     }
-    return false;
+    if (wo139rules::should_suppress_trespass_hud(ulv, g_on.load(std::memory_order_relaxed), g_quiet.load(std::memory_order_relaxed),
+                                                 g_hostVerdict.load(std::memory_order_relaxed))) {
+        c_quietedRefresh.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    g_hudShown.store(true, std::memory_order_relaxed);
+    g_origSetTrespass(self, lv);
+}
+
+bool push_hud_trespass(void* hud, int lv) {
+    if (!hud || !g_origSetTrespass) return false;
+    KCDMP_FAULT_CALL(site, "wo139::SetTrespassState");
+    return fault::guarded(site, [&] { g_origSetTrespass(hud, lv); });
 }
 
 bool player_pos(float p[3]) {
@@ -254,13 +287,16 @@ void install() {
     char implAt[96]; anchor::describe(impl, implAt, sizeof implAt);
     g_armed = true; g_why = "";
     logf("WO139-BUILD trespass detector ARMED at %s (C_UIHudStates::SetTrespassState %s): pass-through, off until the agent's Config", g_where, implAt);
-    // the HUD's own refresh calls the implementation directly: the joiner's hidden warning is gated there too
+    // the HUD's own refresh calls the implementation directly: detour it so host-confirmed trespass can also be pushed live
     const char* whyImpl = nullptr;
-    if (inlinehook::install_gate(const_cast<uint8_t*>(impl), kImplPrologue, sizeof kImplPrologue, &impl_gate, &whyImpl)) {
+    void* origImpl = nullptr;
+    if (inlinehook::install_detour(const_cast<uint8_t*>(impl), kImplPrologue, sizeof kImplPrologue,
+                                   reinterpret_cast<void*>(&impl_detour), &origImpl, &whyImpl)) {
+        g_origSetTrespass = reinterpret_cast<SetTrespassFn>(origImpl);
         g_implGated = true;
-        logf("WO139-BUILD trespass HUD gate ARMED at %s too (the HUD's own refresh)", implAt);
+        logf("WO139-BUILD trespass HUD detour ARMED at %s too (host-gated refresh + live push)", implAt);
     } else {
-        logf("WO139-BUILD trespass HUD gate on SetTrespassState NOT armed -- %s (the listener's gate still holds)", whyImpl ? whyImpl : "install failed");
+        logf("WO139-BUILD trespass HUD detour on SetTrespassState NOT armed -- %s (the listener's gate still holds)", whyImpl ? whyImpl : "install failed");
     }
 }
 
@@ -270,6 +306,9 @@ void set_frame_callback(FrameFn fn) { g_frame = fn; }
 
 void on_pipe_closed() {
     g_on = false;
+    g_hostVerdict.store(0, std::memory_order_relaxed);
+    g_hudShown.store(false, std::memory_order_relaxed);
+    g_hudStates.store(nullptr, std::memory_order_relaxed);
     main_thread::post([] { g_sentLevel = 0xFF; clear_all_pursuits("the agent went away"); });
 }
 
@@ -306,7 +345,8 @@ uint8_t handle(const uint8_t* body, size_t len, uint8_t* out, size_t cap, size_t
             }
             if (on && !g_armed.load()) { out[0] = 0; out[1] = 0xFF; *outLen = 2; return kRNotArmed; }
             const bool was = g_on.exchange(on);
-            if (on && !was) g_sentLevel = 0xFF;   // the current level goes out once (the joiner may already stand in one)
+            if (on && !was) { g_sentLevel = 0xFF; g_hostVerdict.store(0, std::memory_order_relaxed); }   // the current level goes out once (the joiner may already stand in one)
+            if (!on && was) { g_hostVerdict.store(0, std::memory_order_relaxed); g_hudShown.store(false, std::memory_order_relaxed); }
             if (on != was) logf("WO139-CONFIG trespass detector %s", on ? "ON (joiner of a shared world)" : "off");
             out[0] = g_armed.load() ? 1 : 0;
             out[1] = static_cast<uint8_t>(g_level.load() & 0xFF);
@@ -356,11 +396,55 @@ uint8_t handle(const uint8_t* body, size_t len, uint8_t* out, size_t cap, size_t
             *outLen = 1;
             return ok ? kROk : kRNotArmed;
         }
+        case kOpHudVerdict: {
+            if (len != 2 || cap < 1) return kRBadRequest;
+            const uint8_t verdict = body[1];
+            if (verdict > 2) return kRBadRequest;
+            *outLen = 1;
+            g_hostVerdict.store(verdict, std::memory_order_relaxed);
+            if (!g_on.load(std::memory_order_relaxed) || !g_quiet.load(std::memory_order_relaxed)) {
+                out[0] = 0;
+                return kROk;
+            }
+            void* hud = g_hudStates.load(std::memory_order_relaxed);
+            const uint32_t lv = g_level.load(std::memory_order_relaxed);
+            if (!g_origSetTrespass || !hud) {
+                out[0] = 2;
+                return kROk;
+            }
+            if (verdict == 1 && wo139rules::is_trespassing(lv)) {
+                if (!push_hud_trespass(hud, static_cast<int>(lv))) {
+                    out[0] = 3;
+                    logf("WO157-HUD SetTrespassState(%u) FAULTED", lv);
+                    return kROk;
+                }
+                g_hudShown.store(true, std::memory_order_relaxed);
+                c_hudPushed.fetch_add(1, std::memory_order_relaxed);
+                logf("WO157-HUD host confirmed private -> SetTrespassState(%u) pushed [n=%u]", lv, c_hudPushed.load());
+                out[0] = 1;
+                return kROk;
+            }
+            if ((verdict == 2 || verdict == 0) && g_hudShown.load(std::memory_order_relaxed)) {
+                if (!push_hud_trespass(hud, 0)) {
+                    out[0] = 3;
+                    logf("WO157-HUD SetTrespassState(0) FAULTED");
+                    return kROk;
+                }
+                g_hudShown.store(false, std::memory_order_relaxed);
+                c_hudCleared.fetch_add(1, std::memory_order_relaxed);
+                logf("WO157-HUD host verdict=%u -> SetTrespassState(0) cleared [n=%u]", verdict, c_hudCleared.load());
+                out[0] = 1;
+                return kROk;
+            }
+            out[0] = 0;
+            return kROk;
+        }
         case kOpStatus: {
-            char line[420];
+            char line[480];
             const int n = std::snprintf(line, sizeof line,
-                "WO139-NATIVE trespass armed=%d on=%d quiet=%d quieted=%u refresh_gate=%d refresh_quieted=%u at=%s level=%u told=%u edges=%u sent=%u pursuits=%zu on=%u off=%u fail=%u busy=%u host_struck=%u contexts=%u punish_gate_armed=%d punish_skipped=%u%s%s",
-                g_armed.load() ? 1 : 0, g_on.load() ? 1 : 0, g_quiet.load() ? 1 : 0, c_quieted.load(), g_implGated.load() ? 1 : 0, c_quietedRefresh.load(), g_where, g_level.load(), g_told.load(), c_edges.load(), c_sent.load(),
+                "WO139-NATIVE trespass armed=%d on=%d quiet=%d verdict=%u hud_shown=%d pushed=%u cleared=%u quieted=%u refresh_gate=%d refresh_quieted=%u at=%s level=%u told=%u edges=%u sent=%u pursuits=%zu on=%u off=%u fail=%u busy=%u host_struck=%u contexts=%u punish_gate_armed=%d punish_skipped=%u%s%s",
+                g_armed.load() ? 1 : 0, g_on.load() ? 1 : 0, g_quiet.load() ? 1 : 0, static_cast<unsigned>(g_hostVerdict.load()), g_hudShown.load() ? 1 : 0,
+                c_hudPushed.load(), c_hudCleared.load(), c_quieted.load(), g_implGated.load() ? 1 : 0, c_quietedRefresh.load(), g_where, g_level.load(), g_told.load(), c_edges.load(), c_sent.load(),
                 g_pursuits.size(), c_pursueOn.load(), c_pursueOff.load(), c_pursueFail.load(), c_pursueBusy.load(), c_hostStruck.load(), c_context.load(),
                 wo137::punish_gate_armed() ? 1 : 0, wo137::punish_skipped(),
                 g_armed.load() ? "" : " why=", g_armed.load() ? "" : g_why);

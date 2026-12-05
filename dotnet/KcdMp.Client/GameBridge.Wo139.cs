@@ -69,6 +69,12 @@ public partial class GameBridge
     // being received and the copies this agent set the context on (only those are ever cleared: the engine counts it)
     private readonly List<string> _w139ShopParts = new();
     private readonly ConcurrentDictionary<string, bool> _w139ShopSet = new(StringComparer.Ordinal);
+    // Impatient Fork (0.65.6.5): joiner copies muted from local direct-player trespass reactions while their shop is open on host
+    // or while woken for a local conversation (refcount-safe via _w139NoTrespassApplied).
+    private readonly ConcurrentDictionary<string, bool> _w139NoTrespassShop = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, bool> _w139NoTrespassTalk = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, bool> _w139NoTrespassApplied = new(StringComparer.Ordinal);
+    private const string W139NoTrespassCtx = "crime_disabledDirectPlayerTrespassReactions";
     private string? _w139ShopsSent;
     private long _w139ShopsAtMs, _w139ShopsSentAtMs;
     private long _w139HorsesAtMs, _w139HorsesSentAtMs, _w139ModeAtMs;
@@ -104,6 +110,12 @@ public partial class GameBridge
         _w139Pursuits.Clear();      // the DLL clears the pairs it set when the pipe closes
         _w139Records.Clear();
         _w139StoppedHere.Clear();
+        _w139ShopSet.Clear();
+        _w139NoTrespassShop.Clear();
+        _w139NoTrespassTalk.Clear();
+        _w139NoTrespassApplied.Clear();
+        _w157LastTrespassVerdict = "";
+        Wo157ClearDesyncNotices();
         try { await _combat.Wo139ConfigAsync(false); } catch { }
         try { await _combat.Wo139PunishGateAsync(false); } catch { }
         _w139CfgKey = -1;
@@ -196,6 +208,7 @@ public partial class GameBridge
         Interlocked.Increment(ref _w139Trespass);
         _w139TrespassLevel = level;
         bool now = level >= 3, before = prev >= 3 && prev != 0xFF;
+        if (!now) _w157LastTrespassVerdict = "";
         Console.WriteLine(FormattableString.Invariant($"MP-W139 trespass level {prev} -> {level} at ({x:F1}, {y:F1}, {z:F1}){(now && !before ? " -- entered someone's property" : !now && before ? " -- left it" : "")}"));
         if (now && W139Joiner && W139On) await Wo139ReportTrespassAsync(x, y, z, "entered");
     }
@@ -907,6 +920,9 @@ public partial class GameBridge
                 case Protocol.CrimeHostKeepers:   // WO-221 B
                     Wo221OnKeepersText(m.Text);
                     return;
+                case Protocol.CrimeHostTrespass:   // Impatient Fork (0.65.6.5): host area verdict for trespass HUD
+                    await Wo157OnHostTrespassVerdictAsync(m.Tok, m.Text);
+                    return;
                 case Protocol.CrimeHostShops when Wo139Rules.TryParseHorses(m.Text, out int spart, out int snparts, out var keepers):
                     if (spart == 1) _w139ShopParts.Clear();
                     _w139ShopParts.AddRange(keepers);
@@ -990,13 +1006,17 @@ public partial class GameBridge
                 {
                     bool on = f[1] == "1";
                     string keeper = f[0];
-                    if (!on && !_w139ShopSet.ContainsKey(keeper)) return;   // never set here: not ours to clear
+                    if (!on && !_w139ShopSet.ContainsKey(keeper) && !_w139NoTrespassShop.ContainsKey(keeper)) return;   // never set here: not ours to clear
                     _ = Task.Run(async () =>
                     {
-                        var res = await _combat.Wo139ContextAsync(on, "shop_sellerReadyToSell", keeper);
-                        if (on && res == 1) _w139ShopSet[keeper] = true;
-                        if (!on && res is 1 or 0) _w139ShopSet.TryRemove(keeper, out _);
-                        Console.WriteLine($"MP-W139 joiner: {keeper} {(on ? "ready to sell here (the host's keeper is)" : "no longer ready to sell")} -- shop_sellerReadyToSell {res switch { 1 => "set", 0 => "already so", null => "no answer", _ => $"not set ({res.Value.ToString(CultureInfo.InvariantCulture)})" }}");
+                        if (on || _w139ShopSet.ContainsKey(keeper))
+                        {
+                            var res = await _combat.Wo139ContextAsync(on, "shop_sellerReadyToSell", keeper);
+                            if (on && res == 1) _w139ShopSet[keeper] = true;
+                            if (!on && res is 1 or 0) _w139ShopSet.TryRemove(keeper, out _);
+                            Console.WriteLine($"MP-W139 joiner: {keeper} {(on ? "ready to sell here (the host's keeper is)" : "no longer ready to sell")} -- shop_sellerReadyToSell {res switch { 1 => "set", 0 => "already so", null => "no answer", _ => $"not set ({res.Value.ToString(CultureInfo.InvariantCulture)})" }}");
+                        }
+                        await Wo139SetShopNoTrespassAsync(on, keeper);
                     });
                 }
                 return;
@@ -1036,5 +1056,62 @@ public partial class GameBridge
                 _ = Task.Run(async () => { var s = await _combat.Wo139StatusAsync(); Console.WriteLine($"MP-W139 native: {s ?? "no answer"}"); });
                 return;
         }
+    }
+
+    // ---- Impatient Fork (0.65.6.5): refcount-safe crime_disabledDirectPlayerTrespassReactions on open shopkeepers & woken talk copies ----
+
+    private async Task Wo139ReconcileNoTrespassAsync(string npc)
+    {
+        if (!W139Joiner) return;
+        bool want = _w157CopyQuiet && (_w139NoTrespassShop.ContainsKey(npc) || _w139NoTrespassTalk.ContainsKey(npc));
+        if (want)
+        {
+            if (_w139NoTrespassApplied.ContainsKey(npc)) return;
+            var res = await _combat.Wo139ContextAsync(true, W139NoTrespassCtx, npc);
+            if (res == 1) _w139NoTrespassApplied[npc] = true;
+            if (res is 1 or 0) Console.WriteLine($"MP-W157 joiner: {npc} direct-player trespass reactions muted ({(res == 1 ? "set" : "already so")})");
+        }
+        else
+        {
+            if (!_w139NoTrespassApplied.ContainsKey(npc)) return;
+            var res = await _combat.Wo139ContextAsync(false, W139NoTrespassCtx, npc);
+            if (res is 1 or 0) _w139NoTrespassApplied.TryRemove(npc, out _);
+        }
+    }
+
+    private Task Wo139SetShopNoTrespassAsync(bool on, string keeper)
+    {
+        if (on) _w139NoTrespassShop[keeper] = true; else _w139NoTrespassShop.TryRemove(keeper, out _);
+        return Wo139ReconcileNoTrespassAsync(keeper);
+    }
+
+    private Task Wo139SetTalkNoTrespassAsync(bool on, string npc)
+    {
+        if (on) _w139NoTrespassTalk[npc] = true; else _w139NoTrespassTalk.TryRemove(npc, out _);
+        return Wo139ReconcileNoTrespassAsync(npc);
+    }
+
+    private async Task Wo139ClearTalkNoTrespassAfterGraceAsync(string npc)
+    {
+        // Keep the mute active across WO-201's 2 s post-talk grace window so a copy cannot pop an orange rabbit before re-pausing.
+        await Task.Delay(3500);
+        if (_w141Talking.ContainsKey(npc)) return;
+        await Wo139SetTalkNoTrespassAsync(false, npc);
+    }
+
+    private async Task Wo139ReconcileAllNoTrespassAsync()
+    {
+        foreach (var npc in _w139NoTrespassShop.Keys.Concat(_w139NoTrespassTalk.Keys).Concat(_w139NoTrespassApplied.Keys).Distinct(StringComparer.Ordinal).ToList())
+            await Wo139ReconcileNoTrespassAsync(npc);
+    }
+
+    private void Wo139OnLoad()
+    {
+        _w139ShopSet.Clear();
+        _w139NoTrespassShop.Clear();
+        _w139NoTrespassTalk.Clear();
+        _w139NoTrespassApplied.Clear();
+        _w157LastTrespassVerdict = "";
+        Wo157ClearDesyncNotices();
     }
 }

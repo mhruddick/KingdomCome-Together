@@ -75,7 +75,8 @@ public static partial class Protocol
                       CrimeHostBagTake = 13,       // WO-221 D.4: "<tok> <horse> <class> <units>" -- the partner took this from the owner's horse
                       CrimeHostCorpseLooks = 11,   // WO-221 E.1: "<body>=<12 hex: six zones of blood>,..." -- the wounds of the host's dead bodies
                       CrimeHostHorseOwners = 10,   // WO-221 D: "<horse>=<owner key, 8 hex>,..." or "-" -- the host's record of whose horse is whose
-                      CrimeHostKeepers = 9;   // WO-221 B: "<part> <parts> <name>=<shop db id>,..." -- which shop each keeper near the players keeps
+                      CrimeHostKeepers = 9,   // WO-221 B: "<part> <parts> <name>=<shop db id>,..." -- which shop each keeper near the players keeps
+                      CrimeHostTrespass = 14;  // Impatient Fork (0.65.6.5): "<private|open|public|unknown>" -- host area verdict for joiner trespass HUD
 
     public static string CrimeAskName(byte k) => k switch
     {
@@ -85,7 +86,7 @@ public static partial class Protocol
     public static string CrimeHostName(byte k) => k switch
     {
         CrimeHostJudged => "judged", CrimeHostStop => "stop", CrimeHostPursue => "pursue", CrimeHostRecord => "record",
-        CrimeHostHorses => "horses", CrimeHostCleared => "cleared", CrimeHostMode => "mode", CrimeHostShops => "shops", CrimeHostKeepers => "keepers", CrimeHostHorseOwners => "horse-owners", CrimeHostCorpseLooks => "corpse-looks", CrimeHostBagBase => "bag-base", CrimeHostBagTake => "bag-take", _ => $"unknown-{k}",
+        CrimeHostHorses => "horses", CrimeHostCleared => "cleared", CrimeHostMode => "mode", CrimeHostShops => "shops", CrimeHostKeepers => "keepers", CrimeHostHorseOwners => "horse-owners", CrimeHostCorpseLooks => "corpse-looks", CrimeHostBagBase => "bag-base", CrimeHostBagTake => "bag-take", CrimeHostTrespass => "trespass", _ => $"unknown-{k}",
     };
 }
 

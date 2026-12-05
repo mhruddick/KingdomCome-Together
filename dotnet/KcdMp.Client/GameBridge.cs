@@ -6251,7 +6251,8 @@ public partial class GameBridge(ClientConfig config)
                 Wo155OnEvent(name, arg);
                 return;
             case "w157_cfg":         // WO-157: mp_trespass_hud and the patch's other agent switches
-                Wo157OnEvent(name, arg);
+            case "w157_trespass":    // Impatient Fork (0.65.6.5): host area verdict for joiner trespass HUD + desync notice
+                Wo157OnEvent(name, arg ?? "");
                 return;
             case "w154_falls":       // WO-154 2: mp_avatar_falls on|off
             case "w154_coalesce":    // WO-154 1: mp_quest_coalesce on|off

@@ -84,4 +84,38 @@ public class Wo157Tests
         Assert.Contains(rec.Open, c => c.Kind == "trespass" && c.Id == 0);
         Assert.Equal(0, rec.DropReportedTrespasses());
     }
+
+    // ------------------------------------------------------------ Impatient Fork (0.65.6.5): host-gated trespass HUD & desync cells
+
+    [Fact]
+    public void Host_trespass_verdict_maps_to_hud_code_with_host_hud_switch_twin()
+    {
+        Assert.Equal("private", Wo157Rules.ParseTrespassVerdict("private"));
+        Assert.Equal("open", Wo157Rules.ParseTrespassVerdict(" open "));
+        Assert.Equal("public", Wo157Rules.ParseTrespassVerdict("public"));
+        Assert.Equal("unknown", Wo157Rules.ParseTrespassVerdict("unknown"));
+        Assert.Null(Wo157Rules.ParseTrespassVerdict("bogus"));
+
+        // Switch ON (default): private shows authentic HUD (1), open/public hides (2), unknown clears (0)
+        Assert.Equal((byte)1, Wo157Rules.TrespassHudCode("private", hostHudEnabled: true));
+        Assert.Equal((byte)2, Wo157Rules.TrespassHudCode("open", hostHudEnabled: true));
+        Assert.Equal((byte)2, Wo157Rules.TrespassHudCode("public", hostHudEnabled: true));
+        Assert.Equal((byte)0, Wo157Rules.TrespassHudCode("unknown", hostHudEnabled: true));
+
+        // Twin (switch OFF): never enables HUD via host verdict
+        Assert.Equal((byte)0, Wo157Rules.TrespassHudCode("private", hostHudEnabled: false));
+        Assert.Equal((byte)0, Wo157Rules.TrespassHudCode("open", hostHudEnabled: false));
+
+        // Protocol kind 14 wired cleanly
+        Assert.Equal("trespass", Protocol.CrimeHostName(Protocol.CrimeHostTrespass));
+    }
+
+    [Fact]
+    public void Shop_desync_notice_buckets_nearby_points_into_one_area_cell()
+    {
+        // Both points inside Troskovice apothecary (2291.9, 2014.5) and (2294.3, 2014.9) fall in the same 25 m cell
+        Assert.Equal(Wo157Rules.DesyncAreaCell(2291.9f, 2014.5f), Wo157Rules.DesyncAreaCell(2294.3f, 2014.9f));
+        // Tailor shop ~40 m away (2279.8, 2054.8) lands in a different cell
+        Assert.NotEqual(Wo157Rules.DesyncAreaCell(2291.9f, 2014.5f), Wo157Rules.DesyncAreaCell(2279.8f, 2054.8f));
+    }
 }

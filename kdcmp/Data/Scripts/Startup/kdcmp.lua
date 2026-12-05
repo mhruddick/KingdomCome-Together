@@ -4472,6 +4472,8 @@ local function mp_wo102_pause(name, p, why)
     if KCD2MP_W201TwinWanted and KCD2MP_W201TwinWanted(name, why) then return end
     -- WO-151 3.4: nor a copy the scene guard resumed for a scene's end positioning (until the release).
     if KCD2MP_W151SceneHolds and KCD2MP_W151SceneHolds(name) then return end
+    -- Impatient Fork (0.65.6.5): never freeze a joiner copy mid-crime-interrupt (would strand an orange/red rabbit on HUD).
+    if KCD2MP_W157CrimePauseHold and KCD2MP_W157CrimePauseHold(name, why) then return end
     -- WO-137 Phase 2b: a corpse is never paused. It has no brain to stop, and a
     -- body the host streams dead has to run its own dead-body behaviour (the
     -- lying pose, the kill of a scripted body); the owner-death apply (WO-122)
@@ -22215,6 +22217,12 @@ function KCD2MP_W157HostTrespass(src, id, reported, figure)
         mp_log(string.format("WO157-TRESPASS src=%s id=%s at=(%.1f,%.1f,%.1f) here=%s figure=%s -> %s", tostring(src), tostring(id),
             reported.x or 0, reported.y or 0, reported.z or 0, here, fig, yes and "judged" or "not a trespass in this world"))
     end
+    -- Impatient Fork (0.65.6.5): forward the host's area verdict so the joiner's HUD shows real private trespass and suppresses stale open shops.
+    local verdict = yes and "private"
+        or ((here == "open" or fig == "open") and "open"
+        or ((here == "unknown" or fig == "unknown") and "unknown" or "public"))
+    KCD2MP_EmitEvent("w157_trespass", string.format("%s %s %s %.1f %.1f %.1f", tostring(src), tostring(id), verdict,
+        reported.x or 0, reported.y or 0, reported.z or 0))
     return yes
 end
 
@@ -22240,6 +22248,113 @@ function KCD2MP_W157SetTrespassHud(arg)
     if v == "bad" or v == nil then mp_log("mp_trespass_hud: expected on|off"); return false end
     KCD2MP_EmitEvent("w157_cfg", "trespass_hud=" .. (v and "on" or "off"))
     mp_log("WO157-TOGGLE mp_trespass_hud " .. (v and "on" or "off"))
+    return true
+end
+
+-- Impatient Fork (0.65.6.5): host-gated trespass HUD, woken-copy trespass mute, temporary desync notice, and stuck-rabbit pause guard.
+function KCD2MP_W157SetHostHud(arg)
+    local v = KCD2MP_Wo122ParseBool(arg)
+    if v == "bad" or v == nil then mp_log("mp_trespass_host_hud: expected on|off"); return false end
+    KCD2MP_EmitEvent("w157_cfg", "trespass_host_hud=" .. (v and "on" or "off"))
+    mp_log("WO157-TOGGLE mp_trespass_host_hud " .. (v and "on" or "off"))
+    return true
+end
+
+function KCD2MP_W157SetCopyQuiet(arg)
+    local v = KCD2MP_Wo122ParseBool(arg)
+    if v == "bad" or v == nil then mp_log("mp_trespass_copy_quiet: expected on|off"); return false end
+    KCD2MP_EmitEvent("w157_cfg", "trespass_copy_quiet=" .. (v and "on" or "off"))
+    mp_log("WO157-TOGGLE mp_trespass_copy_quiet " .. (v and "on" or "off"))
+    return true
+end
+
+function KCD2MP_W157SetDesyncNotice(arg)
+    local v = KCD2MP_Wo122ParseBool(arg)
+    if v == "bad" or v == nil then mp_log("mp_trespass_desync_notice: expected on|off"); return false end
+    KCD2MP_EmitEvent("w157_cfg", "trespass_desync_notice=" .. (v and "on" or "off"))
+    mp_log("WO157-TOGGLE mp_trespass_desync_notice " .. (v and "on" or "off"))
+    return true
+end
+
+KCD2MP.W157_RABBIT_CTXS = {
+    "crime_escalationLevel_confrontingTrespass",
+    "crime_interruptWatchTrespass",
+    "crime_interruptWatchCampTrespass",
+    "crime_interruptSelfhelp",
+    "crime_escalationLevel_setFromBehavior_selfhelp",
+}
+KCD2MP.W157_RABBIT_MAX_S = 6.0
+KCD2MP.w157.rabbitGuard = KCD2MP.w157.rabbitGuard ~= false
+KCD2MP.w157.rabbitWait = KCD2MP.w157.rabbitWait or {}
+
+function KCD2MP_W157SetRabbitGuard(arg)
+    local v = KCD2MP_Wo122ParseBool(arg)
+    if v == "bad" then mp_log("mp_rabbit_guard: expected on|off"); return false end
+    if v ~= nil then KCD2MP.w157.rabbitGuard = v end
+    mp_log("WO157-TOGGLE mp_rabbit_guard " .. (KCD2MP.w157.rabbitGuard and "on" or "off") .. " -- never pause a joiner copy while it holds an active crime-interrupt/rabbit state")
+    return true
+end
+
+-- Joiner: called by mp_wo102_pause right before wh_ai_PauseNPC. If a non-host-stop copy is mid crime-interrupt
+-- (e.g. interrupt_watchTrespass holding the global confrontingTrespass orange rabbit), defer pausing, send
+-- crime:forgetCrimesData so its BT exits the decorator cleanly, and retry pausing once clear (bounded by 6 s).
+-- Guards held by a legitimate host crime stop (KCD2MP_W139StopHeld) are never forgotten or paused here.
+function KCD2MP_W157CrimePauseHold(name, why)
+    local w = KCD2MP.w157
+    if w.rabbitGuard == false then return false end
+    if not (KCD2MP.w137 and KCD2MP.w137.joiner) then return false end
+    if KCD2MP._npcPaused and KCD2MP._npcPaused[name] then return false end
+    if KCD2MP_W139StopHeld and KCD2MP_W139StopHeld(name) then return true end
+    local e = nil
+    pcall(function() e = System.GetEntityByName(name) end)
+    if not (e and e.soul and e.soul.HasScriptContext) then
+        w.rabbitWait[name] = nil
+        return false
+    end
+    local active = nil
+    for _, ctx in ipairs(KCD2MP.W157_RABBIT_CTXS) do
+        local ok, has = pcall(function() return e.soul:HasScriptContext(ctx) == true end)
+        if ok and has then active = ctx; break end
+    end
+    if not active then
+        if w.rabbitWait[name] then
+            w.rabbitWait[name] = nil
+            mp_log(string.format("WO157-RABBIT cleared npc=%s -- crime interrupt exited cleanly; pausing now", tostring(name)))
+        end
+        return false
+    end
+    local now = os.clock()
+    local rw = w.rabbitWait[name]
+    if not rw then
+        rw = { since = now, forgotAt = -1e9, scheduled = false }
+        w.rabbitWait[name] = rw
+    end
+    if (now - rw.since) >= KCD2MP.W157_RABBIT_MAX_S then
+        w.rabbitWait[name] = nil
+        mp_log(string.format("WO157-RABBIT give-up npc=%s ctx=%s after %.1f s -- pausing anyway", tostring(name), tostring(active), now - rw.since))
+        return false
+    end
+    if (now - rw.forgotAt) >= 2.0 and e.this and XGenAIModule and XGenAIModule.MakeTableFromType and XGenAIModule.SendMessageToEntityData then
+        rw.forgotAt = now
+        local t = nil
+        pcall(function() t = XGenAIModule.MakeTableFromType("crime:forgetCrimesData") end)
+        if t then
+            pcall(function() t.self = e.this.id end)
+            pcall(function() XGenAIModule.SendMessageToEntityData(e.this.id, "crime:forgetCrimesData", t) end)
+        end
+        w.stats.rabbitHolds = (w.stats.rabbitHolds or 0) + 1
+        mp_log(string.format("WO157-RABBIT hold npc=%s ctx=%s why=%s -- deferring pause and sending crime:forgetCrimesData so HUD rabbit clears", tostring(name), tostring(active), tostring(why)))
+    end
+    if not rw.scheduled then
+        rw.scheduled = true
+        Script.SetTimer(1000, function()
+            if w.rabbitWait[name] then w.rabbitWait[name].scheduled = false end
+            local p = KCD2MP.npcPuppets and KCD2MP.npcPuppets[name]
+            if p and not (KCD2MP._npcPaused and KCD2MP._npcPaused[name]) then
+                mp_wo102_pause(name, p, "w157-rabbit-retry")
+            end
+        end)
+    end
     return true
 end
 
@@ -31211,7 +31326,11 @@ local ok, err = pcall(function()
     System.AddCCommand("mp_guard_respite", 'KCD2MP_W154SetGuardRespite(%line)', "WO-154: no guard stops or attacks a partner who is down, or for 2 minutes after he is up (30 s after his mp_unstuck); a stop turned into an attack is 'fled' only when he moved away (default on): mp_guard_respite on|off")
     System.AddCCommand("mp_trespass_host", 'KCD2MP_W157SetHostCheck(%line)', "WO-157: (host) a partner's trespass is judged only where your own world calls the spot private -- an open shop is not (default on): mp_trespass_host on|off")
     System.AddCCommand("mp_stop_grace", 'KCD2MP_W157SetStopGrace(%line)', "WO-157: (joiner) the first time you walk away from a guard's stop it is told, not counted as fleeing (default on): mp_stop_grace on|off")
-    System.AddCCommand("mp_trespass_hud", 'KCD2MP_W157SetTrespassHud(%line)', "WO-157: (joiner) your own game's trespass warning in a co-op session; off = hidden, the host's world decides a trespass (default off): mp_trespass_hud on|off")
+    System.AddCCommand("mp_trespass_hud", 'KCD2MP_W157SetTrespassHud(%line)', "WO-157: (joiner) your own game's trespass warning in a co-op session; off = host-gated, on = always show local (default off): mp_trespass_hud on|off")
+    System.AddCCommand("mp_trespass_host_hud", 'KCD2MP_W157SetHostHud(%line)', "Impatient Fork (0.65.6.5): (joiner) show KCD2's trespass HUD when the host confirms the area is private, hide on open/public shops (default on): mp_trespass_host_hud on|off")
+    System.AddCCommand("mp_trespass_copy_quiet", 'KCD2MP_W157SetCopyQuiet(%line)', "Impatient Fork (0.65.6.5): (joiner) mute direct-player trespass reactions on open shopkeepers and woken talk copies so stale shop areas never trigger local fines/rabbits (default on): mp_trespass_copy_quiet on|off")
+    System.AddCCommand("mp_trespass_desync_notice", 'KCD2MP_W157SetDesyncNotice(%line)', "Impatient Fork (0.65.6.5): (host) show a once-per-area notice when a partner's shop trespass desync is suppressed (default on): mp_trespass_desync_notice on|off")
+    System.AddCCommand("mp_rabbit_guard", 'KCD2MP_W157SetRabbitGuard(%line)', "Impatient Fork (0.65.6.5): (joiner) defer re-pausing a copy while it holds an active crime-interrupt/rabbit context and tell it to forget local false crime first (default on): mp_rabbit_guard on|off")
     System.AddCCommand("mp_avatar_look", 'KCD2MP_W157SetAvatarLook(%line)', "WO-157: a partner's figure looks around on its own (its look IK); off = no look poses, which flooded its animation queue (default off): mp_avatar_look on|off")
     System.AddCCommand("mp_talk_free", 'KCD2MP_W157SetTalkFree(%line)', "WO-157: (joiner) talking to a host copy resets its stance and activity first (the game's reset knows no other element), so it takes the conversation and a trade (default on): mp_talk_free on|off")
     System.AddCCommand("mp_horse_fetch", 'KCD2MP_W160SetHorseFetch(%line)', "WO-160: a joiner's own horse (bought, bonded) is told to the host and comes to his avatar when he whistles (default on): mp_horse_fetch on|off")

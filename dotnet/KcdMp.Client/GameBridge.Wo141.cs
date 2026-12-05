@@ -281,7 +281,15 @@ public partial class GameBridge
     {
         bool was = _w141Talking.ContainsKey(npc);
         if (on) _w141Talking[npc] = true; else _w141Talking.TryRemove(npc, out _);
-        if (was != on) Wo221OnTalk(on, npc);   // WO-221 B (mp_talk_hold): the DLL's lanes ask nothing of it meanwhile
+        if (was != on)
+        {
+            Wo221OnTalk(on, npc);   // WO-221 B (mp_talk_hold): the DLL's lanes ask nothing of it meanwhile
+            if (W137Joiner && !W221On("talk_hold"))
+            {
+                if (on) _ = Wo139SetTalkNoTrespassAsync(true, npc);
+                else _ = Wo139ClearTalkNoTrespassAfterGraceAsync(npc);
+            }
+        }
     }
 
     // ---------------------------------------------------------------- a new joiner

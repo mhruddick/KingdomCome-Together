@@ -1,6 +1,8 @@
 // Copyright (C) 2026 the Kingdom Come: Together contributors (AUTHORS). SPDX-License-Identifier: GPL-3.0-only
 // GPLv3 section 7 additional terms: NOTICE. This project's own code only; Kingdom Come: Deliverance II and its
 // content belong to Warhorse Studios and PLAION. Unofficial, free, not affiliated with or endorsed by them.
+using System.Collections.Concurrent;
+using System.Globalization;
 using KcdMp.Wire;
 
 namespace KcdMp.Client;
@@ -44,11 +46,39 @@ public partial class GameBridge
 
     // ------------------------------------------------------------ switches (w157_cfg key=on|off ...)
 
-    /// <summary>mp_trespass_hud (joiner, default off): his own game's trespass warning is shown again (0.45.1).</summary>
+    /// <summary>mp_trespass_hud (joiner, default off): his own game's trespass warning is shown unconditionally (0.45.1).</summary>
     private volatile bool _w157TrespassHud;
+    /// <summary>Impatient Fork (0.65.6.5) mp_trespass_host_hud (joiner, default on): host-confirmed private trespass shows the real KCD2 HUD icon.</summary>
+    private volatile bool _w157HostHud = true;
+    /// <summary>Impatient Fork (0.65.6.5) mp_trespass_copy_quiet (joiner, default on): sets crime_disabledDirectPlayerTrespassReactions on open shopkeepers &amp; woken talk copies.</summary>
+    private volatile bool _w157CopyQuiet = true;
+    private string _w157LastTrespassVerdict = "";
+
+    // #region Temporary trespass desync notice (0.65.6.5 -- easy to disable via mp_trespass_desync_notice off or delete this region)
+    private volatile bool _w157DesyncNotice = true;
+    private readonly ConcurrentDictionary<(byte Peer, int CellX, int CellY), long> _w157DesyncNoticed = new();
+
+    private void Wo157MaybeNoticeShopDesync(byte src, float x, float y)
+    {
+        if (!_w157DesyncNotice) return;
+        var (cx, cy) = Wo157Rules.DesyncAreaCell(x, y);
+        long now = Environment.TickCount64;
+        if (!_w157DesyncNoticed.TryAdd((src, cx, cy), now)) return;
+        Console.WriteLine(FormattableString.Invariant($"WO157-DESYNC host noticed shop trespass desync for partner {src} at ({x:F1},{y:F1}) cell=({cx},{cy}) -- open here, suppressed on joiner"));
+        const string msg = "Shop trespass desync detected for partner (open here) -- auto-suppressed.";
+        _ = ExecLuaAsync($"if KCD2MP_ShowNativeToast then KCD2MP_ShowNativeToast(\"{EscapeLua(msg)}\") end");
+    }
+
+    private void Wo157ClearDesyncNotices() => _w157DesyncNoticed.Clear();
+    // #endregion
 
     private void Wo157OnEvent(string name, string arg)
     {
+        if (name == "w157_trespass")
+        {
+            if (W139Host) Wo157OnHostTrespassEvent((arg ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries));
+            return;
+        }
         if (name != "w157_cfg") return;
         foreach (var kv in arg.Split(' ', StringSplitOptions.RemoveEmptyEntries))
         {
@@ -59,9 +89,53 @@ public partial class GameBridge
             {
                 case "trespass_hud":
                     if (_w157TrespassHud != on) { _w157TrespassHud = on; _w139CfgKey = -1; }   // the next 1 s tick pushes it
-                    Console.WriteLine($"MP-W157 mp_trespass_hud {(on ? "on: this joiner's own game shows its trespass warning" : "off: the host's world decides a trespass; this game's own warning is hidden in a session")}");
+                    Console.WriteLine($"MP-W157 mp_trespass_hud {(on ? "on: this joiner's own game shows its trespass warning" : "off: the host's world decides a trespass; this game's own warning is host-gated in a session")}");
+                    break;
+                case "trespass_host_hud":
+                    _w157HostHud = on;
+                    if (!on) _ = _combat.Wo139HudVerdictAsync(0);
+                    Console.WriteLine($"MP-W157 mp_trespass_host_hud {(on ? "on: host-confirmed private trespass shows KCD2's trespass HUD" : "off: joiner trespass HUD stays hidden while mp_trespass_hud is off")}");
+                    break;
+                case "trespass_copy_quiet":
+                    _w157CopyQuiet = on;
+                    _ = Wo139ReconcileAllNoTrespassAsync();
+                    Console.WriteLine($"MP-W157 mp_trespass_copy_quiet {(on ? "on: open shopkeepers and woken talk copies ignore stale local trespass" : "off: woken copies use local trespass reactions")}");
+                    break;
+                case "trespass_desync_notice":
+                    _w157DesyncNotice = on;
+                    Console.WriteLine($"MP-W157 mp_trespass_desync_notice {(on ? "on: host shows once-per-area notice when shop trespass desync is suppressed" : "off")}");
                     break;
             }
+        }
+    }
+
+    /// <summary>Host: Lua KCD2MP_W157HostTrespass emitted &lt;src&gt; &lt;id&gt; &lt;verdict&gt; &lt;x&gt; &lt;y&gt; &lt;z&gt;.</summary>
+    private void Wo157OnHostTrespassEvent(string[] f)
+    {
+        if (f.Length < 6 || !byte.TryParse(f[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out byte src)
+            || !uint.TryParse(f[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out uint id)) return;
+        string? verdict = Wo157Rules.ParseTrespassVerdict(f[2]);
+        if (verdict is null) return;
+        _ = Wo139SendAsync(Protocol.CrimeHostUp, src, Protocol.CrimeHostTrespass, id, verdict);
+        if (verdict == "open"
+            && float.TryParse(f[3], NumberStyles.Float, CultureInfo.InvariantCulture, out float x)
+            && float.TryParse(f[4], NumberStyles.Float, CultureInfo.InvariantCulture, out float y))
+        {
+            Wo157MaybeNoticeShopDesync(src, x, y);
+        }
+    }
+
+    /// <summary>Joiner: host answered our trespass report with its world's area verdict (private | open | public | unknown).</summary>
+    private async Task Wo157OnHostTrespassVerdictAsync(uint tok, string text)
+    {
+        string? verdict = Wo157Rules.ParseTrespassVerdict(text);
+        if (verdict is null) return;
+        byte code = Wo157Rules.TrespassHudCode(verdict, _w157HostHud);
+        byte? res = await _combat.Wo139HudVerdictAsync(code);
+        if (_w157LastTrespassVerdict != verdict)
+        {
+            _w157LastTrespassVerdict = verdict;
+            Console.WriteLine($"MP-W157 joiner: host verdict for trespass #{tok} is '{verdict}' -> HUD {(code == 1 ? "shown (private)" : "hidden")} (dll={(res?.ToString(CultureInfo.InvariantCulture) ?? "no-answer")})");
         }
     }
 

@@ -39,7 +39,20 @@ int wo139_rules_tests(int* passed) {
     RCHECK(context_allowed("crime_ignoredNPCHitVolume"), "the witnessed-hit context (WO-68)");
     RCHECK(context_allowed("crime_ignoredHorseTheft_Horse"), "a legal horse (the lent-horse quests' own lever)");
     RCHECK(context_allowed("shop_sellerReadyToSell"), "a keeper ready to sell (the dialogue's Trade option, mirrored from the host's world)");
+    RCHECK(context_allowed("crime_disabledDirectPlayerTrespassReactions"), "woken joiner copy trespass-reaction mute (0.65.6.5)");
     RCHECK(!context_allowed("shop_sellerReadyToSellX") && !context_allowed("activity_seller"), "...exactly that one shop context");
+
+    // host-gated trespass HUD rule (0.65.6.5)
+    RCHECK(!should_suppress_trespass_hud(0, true, true, 0) && !should_suppress_trespass_hud(1, true, true, 2)
+           && !should_suppress_trespass_hud(2, true, true, 2), "non-trespassing levels (0/1/2) always pass through to clear HUD");
+    RCHECK(should_suppress_trespass_hud(3, true, true, 0) && should_suppress_trespass_hud(4, true, true, 0),
+           "pending host verdict suppresses immediate HUD flicker on joiner");
+    RCHECK(should_suppress_trespass_hud(3, true, true, 2) && should_suppress_trespass_hud(4, true, true, 2),
+           "host open/public verdict keeps desynced shop HUD quiet");
+    RCHECK(!should_suppress_trespass_hud(3, true, true, 1) && !should_suppress_trespass_hud(4, true, true, 1),
+           "host private verdict allows authentic trespass HUD on joiner");
+    RCHECK(!should_suppress_trespass_hud(3, true, false, 2), "mp_trespass_hud on (quiet=false) passes all levels through");
+    RCHECK(!should_suppress_trespass_hud(3, false, true, 0), "solo (sessionOn=false) never suppresses HUD");
     RCHECK(!context_allowed("combat_forcedTarget"), "a Relation context is not an entity one (op 3 owns it)");
     RCHECK(!context_allowed("crime_isAuthority") && !context_allowed("crime_disableReport"), "nothing else, not even another crime context");
     RCHECK(!context_allowed("") && !context_allowed(nullptr), "empty / null refused");

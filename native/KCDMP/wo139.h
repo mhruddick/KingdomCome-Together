@@ -60,6 +60,7 @@ constexpr uint8_t kOpStatus = 2;
 constexpr uint8_t kOpPursue = 3;
 constexpr uint8_t kOpContext = 4;
 constexpr uint8_t kOpPunishGate = 5;
+constexpr uint8_t kOpHudVerdict = 6;   // Impatient Fork (0.65.6.5): [verdict:1] (0=unknown/clear, 1=private, 2=open/public) -> [applied:1]
 
 constexpr uint8_t kROk         = 0;
 constexpr uint8_t kRBadRequest = 1;
