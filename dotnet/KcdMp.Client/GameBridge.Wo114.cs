@@ -273,6 +273,8 @@ public partial class GameBridge
     /// <summary>"FastTravel: started..." / "FastTravel: ended..." on this machine (LogTailGameTransport).</summary>
     private void Wo114OnLocalFastTravel(bool active)
     {
+        // Fast travel plays ApseOpen without ApseClose: ensure Lua's Apse screenOpen flag clears cleanly.
+        _ = ExecLuaAsync("if KCD2MP_W172TradeScreen then KCD2MP_W172TradeScreen(0) end");
         if (_combatRoleApplied && _isDamageAuthority)
         {
             Wo167OnHostTravel(active);   // WO-167 FT2: one shared travel -- the joiners run it too

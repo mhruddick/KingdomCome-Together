@@ -3304,6 +3304,17 @@ public partial class GameBridge(ClientConfig config)
         _dmgGuardIdentityAtUtc = DateTime.MinValue;
 
         var now = DateTime.UtcNow;
+        // Impatient Fork (0.65.6.8): in a shared world, reloading an earlier save reloads all players into that save;
+        // WO-40's legacy separate-world forward clock convergence must NOT fast-forward the reloaded save to pre-reload time.
+        if (!ReloadReconcile.ShouldConvergeReloadClock(_sharedWorld, _joinedWorld, _w157ReloadKeepTime))
+        {
+            _reloadConvergeTarget = null;
+            _peerWorldTimeUtc = DateTime.MinValue;
+            _lastPolledWorldTime = currentTime;
+            _lastPollUtc = now;
+            Console.WriteLine($"[timeskip] reload: shared world -- keeping reloaded save clock {currentTime} (was {preReloadTime}; WO-40 forward convergence skipped)");
+            return;
+        }
         // WO-123: a join holds the world at the moment its save was written --
         // the save the joiner loads. Moving this clock forward now would put the
         // host hours past it (observed: 752222 -> 766055 mid-pause). The join

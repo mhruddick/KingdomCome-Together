@@ -131,6 +131,11 @@ public partial class GameBridge
     {
         Wo147ForgetGuardsOnLoad(what);   // WO-147: a load re-creates the copies -- their guards are gone with the old ones
         Wo139OnLoad();                   // Impatient Fork (0.65.6.5): load recreates souls/areas; reset trespass context + desync cache
+        if (!ReloadReconcile.ShouldConvergeReloadClock(_sharedWorld, _joinedWorld, _w157ReloadKeepTime))
+        {
+            _reloadConvergeTarget = null;
+            _peerWorldTimeUtc = DateTime.MinValue;
+        }
         _w136SettleUntilUtc = DateTime.MinValue;
         _w136LuaReleased = false;
         if (_combat.IsConnected)

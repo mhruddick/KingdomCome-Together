@@ -12564,6 +12564,8 @@ function KCD2MP_LabelTick()
             System.DrawText(10, 10, KCD2MP.pingText, 2)
         end)
     end
+    -- Impatient Fork (0.65.6.8): 12h/24h in-game clock in matching KCD2 gold (mp_clock both|inv|hud|off).
+    if KCD2MP_DrawClock then pcall(KCD2MP_DrawClock) end
 
     -- Interaction prompt (WO-2) shares this loop rather than adding a timer.
     pcall(KCD2MP_DrawInteractionUI)
@@ -22276,6 +22278,91 @@ function KCD2MP_W157SetDesyncNotice(arg)
     return true
 end
 
+function KCD2MP_W157SetReloadKeepTime(arg)
+    local v = KCD2MP_Wo122ParseBool(arg)
+    if v == "bad" or v == nil then mp_log("mp_reload_keep_time: expected on|off"); return false end
+    KCD2MP_EmitEvent("w157_cfg", "reload_keep_time=" .. (v and "on" or "off"))
+    mp_log("WO157-TOGGLE mp_reload_keep_time " .. (v and "on" or "off"))
+    return true
+end
+
+-- Impatient Fork (0.65.6.8): in-game clock display (mp_clock both|inv|hud|off|12h|24h, default both).
+-- Uses CryScriptSystem's verified 8-arg System.DrawText(x, y, text, size, r, g, b, alpha) in KCD2 Inventory gold.
+KCD2MP.clock = KCD2MP.clock or {
+    mode = "both",    -- "both" (default), "inv" (Inventory wooden bar only), "hud" (top-center above compass only), "off"
+    fmt12 = true,     -- 12-hour format ("8:27 AM" / "11:04 PM")
+    size = 2.0,
+    r = 0.886, g = 0.825, b = 0.512, a = 1.0,
+    invX = 0.652, invY = 0.930,   -- right wooden bar slot left of "Main level" (left slot: invX = 0.469)
+    hudX = 0.500, hudY = 0.008,   -- top dead center above the compass
+}
+
+function KCD2MP_ClockFormat(worldTimeS, fmt12)
+    local secs = math.floor(tonumber(worldTimeS) or 0) % 86400
+    if secs < 0 then secs = secs + 86400 end
+    local h = math.floor(secs / 3600)
+    local m = math.floor((secs % 3600) / 60)
+    if fmt12 ~= false then
+        local ap = (h >= 12) and "PM" or "AM"
+        local h12 = h % 12
+        if h12 == 0 then h12 = 12 end
+        return string.format("%d:%02d %s", h12, m, ap)
+    end
+    return string.format("%02d:%02d", h, m)
+end
+
+function KCD2MP_DrawClock()
+    local C = KCD2MP.clock
+    if not C or C.mode == "off" then return false end
+    local mm = KCD2MP.w154menu
+    if mm and mm.clean then return false end
+    local invOpen = (KCD2MP.w172 and KCD2MP.w172.screenOpen == true) or (W201 and W201.inv and W201.inv.open == true)
+    local showInv = invOpen and (C.mode == "inv" or C.mode == "both")
+    local showHud = (not invOpen) and (not KCD2MP.cutsceneActive) and (C.mode == "hud" or C.mode == "both")
+    if not showInv and not showHud then return false end
+    local t = nil
+    if Calendar and Calendar.GetWorldTime then pcall(function() t = Calendar.GetWorldTime() end) end
+    if t == nil then return false end
+    local text = KCD2MP_ClockFormat(t, C.fmt12)
+    local vw, vh = 1920, 1080
+    if System and System.GetViewport then
+        local ok, v = pcall(System.GetViewport)
+        if ok and type(v) == "table" and tonumber(v.width) and tonumber(v.height) and v.width > 0 and v.height > 0 then
+            vw, vh = v.width, v.height
+        end
+    end
+    local sz = tonumber(C.size) or 2.0
+    local cx = showInv and (vw * (C.invX or 0.652)) or (vw * (C.hudX or 0.500))
+    local y = showInv and (vh * (C.invY or 0.930)) or math.max(6, vh * (C.hudY or 0.008))
+    local x = math.max(4, math.floor(cx - (#text * sz * 2.6)))
+    pcall(function() System.DrawText(x, y, text, sz, C.r or 0.886, C.g or 0.825, C.b or 0.512, C.a or 1.0) end)
+    return true
+end
+
+function KCD2MP_SetClock(arg)
+    local C = KCD2MP.clock
+    local a = string.lower((tostring(arg or ""):match("^%s*(%S*)") or ""))
+    if a == "" then
+        local t = nil
+        if Calendar and Calendar.GetWorldTime then pcall(function() t = Calendar.GetWorldTime() end) end
+        mp_log("CLOCK mode=" .. tostring(C.mode) .. " fmt=" .. (C.fmt12 and "12h" or "24h") .. " now=" .. (t and KCD2MP_ClockFormat(t, C.fmt12) or "?"))
+        return true
+    elseif a == "both" or a == "inv" or a == "hud" or a == "off" then
+        C.mode = a
+    elseif a == "on" then
+        if C.mode == "off" then C.mode = "both" end
+    elseif a == "12h" or a == "12" then
+        C.fmt12 = true
+    elseif a == "24h" or a == "24" then
+        C.fmt12 = false
+    else
+        mp_log("mp_clock: expected both|inv|hud|off|on|12h|24h, got '" .. tostring(arg) .. "'")
+        return false
+    end
+    mp_log("CLOCK mode=" .. tostring(C.mode) .. " fmt=" .. (C.fmt12 and "12h" or "24h"))
+    return true
+end
+
 KCD2MP.W157_RABBIT_CTXS = {
     "crime_escalationLevel_confrontingTrespass",
     "crime_interruptWatchTrespass",
@@ -31331,6 +31418,8 @@ local ok, err = pcall(function()
     System.AddCCommand("mp_trespass_copy_quiet", 'KCD2MP_W157SetCopyQuiet(%line)', "Impatient Fork (0.65.6.5): (joiner) mute direct-player trespass reactions on open shopkeepers and woken talk copies so stale shop areas never trigger local fines/rabbits (default on): mp_trespass_copy_quiet on|off")
     System.AddCCommand("mp_trespass_desync_notice", 'KCD2MP_W157SetDesyncNotice(%line)', "Impatient Fork (0.65.6.5): (host) show a once-per-area notice when a partner's shop trespass desync is suppressed (default on): mp_trespass_desync_notice on|off")
     System.AddCCommand("mp_rabbit_guard", 'KCD2MP_W157SetRabbitGuard(%line)', "Impatient Fork (0.65.6.5): (joiner) defer re-pausing a copy while it holds an active crime-interrupt/rabbit context and tell it to forget local false crime first (default on): mp_rabbit_guard on|off")
+    System.AddCCommand("mp_reload_keep_time", 'KCD2MP_W157SetReloadKeepTime(%line)', "Impatient Fork (0.65.6.8): keep a reloaded save's own in-game clock in a shared world instead of WO-40 fast-forwarding back to pre-reload time (default on): mp_reload_keep_time on|off")
+    System.AddCCommand("mp_clock", 'KCD2MP_SetClock(%line)', "Impatient Fork (0.65.6.8): in-game clock in KCD2 gold (both = Inventory wooden bar + top-center above compass, inv = Inventory only, hud = compass HUD only, off, 12h/24h; default both): mp_clock [both|inv|hud|off|12h|24h]")
     System.AddCCommand("mp_avatar_look", 'KCD2MP_W157SetAvatarLook(%line)', "WO-157: a partner's figure looks around on its own (its look IK); off = no look poses, which flooded its animation queue (default off): mp_avatar_look on|off")
     System.AddCCommand("mp_talk_free", 'KCD2MP_W157SetTalkFree(%line)', "WO-157: (joiner) talking to a host copy resets its stance and activity first (the game's reset knows no other element), so it takes the conversation and a trade (default on): mp_talk_free on|off")
     System.AddCCommand("mp_horse_fetch", 'KCD2MP_W160SetHorseFetch(%line)', "WO-160: a joiner's own horse (bought, bonded) is told to the host and comes to his avatar when he whistles (default on): mp_horse_fetch on|off")
@@ -34675,7 +34764,10 @@ do
     function KCD2MP_W201SetTwinsGrace(arg) return KCD2MP_W201Set("twins_grace", arg) end
     function KCD2MP_W201SetMonoExempt(arg) return KCD2MP_W201Set("monologue_rescue_exempt", arg) end
     W201.afterLoad = W201.afterLoad or {}
-    table.insert(W201.afterLoad, function() W201.twins.want, W201.twins.endAt = {}, {} end)
+    table.insert(W201.afterLoad, function()
+        W201.twins.want, W201.twins.endAt = {}, {}
+        if KCD2MP.w172 then KCD2MP.w172.screenOpen = false end
+    end)
     System.AddCCommand("mp_twins_grace", 'KCD2MP_W201SetTwinsGrace(%line)', "WO-201 B8: (joiner) a conversation's twin is never paused while another conversation of yours wants it, or within 2 s of its end (default on): mp_twins_grace on|off")
     System.AddCCommand("mp_monologue_rescue_exempt", 'KCD2MP_W201SetMonoExempt(%line)', "WO-201 B6: (joiner) no conversation rescue ever touches your own monologue; its toast only for a talk you started (default on): mp_monologue_rescue_exempt on|off")
 end

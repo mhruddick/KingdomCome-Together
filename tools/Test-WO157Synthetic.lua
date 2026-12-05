@@ -310,8 +310,82 @@ do
     -- Z6: all four new console commands are registered
     check("Z6: new commands registered",
         CCMDS["mp_trespass_host_hud"] ~= nil and CCMDS["mp_trespass_copy_quiet"] ~= nil
-        and CCMDS["mp_trespass_desync_notice"] ~= nil and CCMDS["mp_rabbit_guard"] ~= nil)
+        and CCMDS["mp_trespass_desync_notice"] ~= nil and CCMDS["mp_rabbit_guard"] ~= nil
+        and CCMDS["mp_reload_keep_time"] ~= nil and CCMDS["mp_clock"] ~= nil)
     noErrs("Z")
+end
+
+-- (K) Impatient Fork (0.65.6.8): mp_clock (12h/24h gold clock in Inventory bar + top-center HUD) + mp_reload_keep_time --------
+do
+    ERRS = {}
+    local DRAWN = {}
+    System.DrawText = function(x, y, text, sz, r, g, b, a)
+        DRAWN[#DRAWN + 1] = { x = x, y = y, text = text, sz = sz, r = r, g = g, b = b, a = a }
+    end
+    System.GetViewport = function() return { width = 1920, height = 1080 } end
+
+    -- K1: 12h & 24h formatting edge cases
+    check("K1a: 08:27 AM", KCD2MP_ClockFormat(8 * 3600 + 27 * 60, true) == "8:27 AM", KCD2MP_ClockFormat(8 * 3600 + 27 * 60, true))
+    check("K1b: 11:04 PM", KCD2MP_ClockFormat(23 * 3600 + 4 * 60, true) == "11:04 PM", KCD2MP_ClockFormat(23 * 3600 + 4 * 60, true))
+    check("K1c: midnight = 12:00 AM", KCD2MP_ClockFormat(0, true) == "12:00 AM", KCD2MP_ClockFormat(0, true))
+    check("K1d: noon = 12:05 PM", KCD2MP_ClockFormat(12 * 3600 + 5 * 60, true) == "12:05 PM", KCD2MP_ClockFormat(12 * 3600 + 5 * 60, true))
+    check("K1e: 24h mode", KCD2MP_ClockFormat(23 * 3600 + 4 * 60, false) == "23:04", KCD2MP_ClockFormat(23 * 3600 + 4 * 60, false))
+
+    -- K2: default mode is "both"
+    check("K2: mp_clock defaults to both + 12h", KCD2MP.clock.mode == "both" and KCD2MP.clock.fmt12 == true)
+
+    -- K3: HUD draw (outside inventory) draws top-center in pixel-matched gold
+    WORLD = 86400 * 72 + 8 * 3600 + 27 * 60
+    KCD2MP.w172.screenOpen = false
+    KCD2MP.cutsceneActive = false
+    if KCD2MP.w154menu then KCD2MP.w154menu.clean = false end
+    DRAWN = {}
+    check("K3: mode=both outside inventory draws at top-center in gold",
+        KCD2MP_DrawClock() == true and #DRAWN == 1 and DRAWN[1].text == "8:27 AM"
+        and DRAWN[1].y < 30 and DRAWN[1].x > 850 and DRAWN[1].x < 1000
+        and DRAWN[1].r > 0.85 and DRAWN[1].g > 0.80 and DRAWN[1].b < 0.55 and DRAWN[1].a == 1.0,
+        DRAWN[1] and (DRAWN[1].text .. " @" .. DRAWN[1].x .. "," .. DRAWN[1].y) or "none")
+
+    -- K4: Inventory open draws in the wooden bar pink box (~65.2%, ~93%)
+    KCD2MP.w172.screenOpen = true
+    DRAWN = {}
+    check("K4: mode=both with inventory open draws in bottom wooden bar",
+        KCD2MP_DrawClock() == true and #DRAWN == 1 and DRAWN[1].text == "8:27 AM"
+        and DRAWN[1].y > 980 and DRAWN[1].x > 1150 and DRAWN[1].x < 1300,
+        DRAWN[1] and (DRAWN[1].text .. " @" .. DRAWN[1].x .. "," .. DRAWN[1].y) or "none")
+
+    -- K5: mode=inv hides outside inventory, shows inside inventory
+    KCD2MP_SetClock("inv")
+    KCD2MP.w172.screenOpen = false; DRAWN = {}
+    check("K5a: mode=inv hidden in world HUD", KCD2MP_DrawClock() == false and #DRAWN == 0)
+    KCD2MP.w172.screenOpen = true; DRAWN = {}
+    check("K5b: mode=inv shown in inventory", KCD2MP_DrawClock() == true and #DRAWN == 1)
+
+    -- K6: mode=hud hides inside inventory, hides during cutscenes
+    KCD2MP_SetClock("hud")
+    KCD2MP.w172.screenOpen = true; DRAWN = {}
+    check("K6a: mode=hud hidden in inventory", KCD2MP_DrawClock() == false and #DRAWN == 0)
+    KCD2MP.w172.screenOpen = false; KCD2MP.cutsceneActive = true; DRAWN = {}
+    check("K6b: mode=hud hidden during cutscenes", KCD2MP_DrawClock() == false and #DRAWN == 0)
+    KCD2MP.cutsceneActive = false
+
+    -- K7: mode=off & mp_clean_screen hide everything; 24h toggle works
+    KCD2MP_SetClock("off"); DRAWN = {}
+    check("K7a: mode=off draws nothing", KCD2MP_DrawClock() == false and #DRAWN == 0)
+    KCD2MP_SetClock("on"); KCD2MP_SetClock("24h"); DRAWN = {}
+    check("K7b: on restores both, 24h formats 08:27", KCD2MP.clock.mode == "both" and KCD2MP_DrawClock() == true and DRAWN[1].text == "08:27")
+    KCD2MP_SetClock("12h")
+    if KCD2MP.w154menu then
+        KCD2MP.w154menu.clean = true; DRAWN = {}
+        check("K7c: mp_clean_screen hides clock", KCD2MP_DrawClock() == false and #DRAWN == 0)
+        KCD2MP.w154menu.clean = false
+    end
+
+    -- K8: mp_reload_keep_time forwards w157_cfg
+    local mark = #LOG
+    check("K8: mp_reload_keep_time off emits w157_cfg", KCD2MP_W157SetReloadKeepTime("off") == true and countEvt("w157_cfg", "reload_keep_time=off", mark) == 1)
+    KCD2MP_W157SetReloadKeepTime("on")
+    noErrs("K")
 end
 
 OUT = table.concat(RESULTS, "\n")

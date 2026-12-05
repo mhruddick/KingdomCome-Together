@@ -52,6 +52,8 @@ public partial class GameBridge
     private volatile bool _w157HostHud = true;
     /// <summary>Impatient Fork (0.65.6.5) mp_trespass_copy_quiet (joiner, default on): sets crime_disabledDirectPlayerTrespassReactions on open shopkeepers &amp; woken talk copies.</summary>
     private volatile bool _w157CopyQuiet = true;
+    /// <summary>Impatient Fork (0.65.6.8) mp_reload_keep_time (both, default on): shared-world save reloads keep the save's real clock instead of WO-40 fast-forwarding to pre-reload time.</summary>
+    private volatile bool _w157ReloadKeepTime = true;
     private string _w157LastTrespassVerdict = "";
 
     // #region Temporary trespass desync notice (0.65.6.5 -- easy to disable via mp_trespass_desync_notice off or delete this region)
@@ -104,6 +106,11 @@ public partial class GameBridge
                 case "trespass_desync_notice":
                     _w157DesyncNotice = on;
                     Console.WriteLine($"MP-W157 mp_trespass_desync_notice {(on ? "on: host shows once-per-area notice when shop trespass desync is suppressed" : "off")}");
+                    break;
+                case "reload_keep_time":
+                    _w157ReloadKeepTime = on;
+                    if (on) { _reloadConvergeTarget = null; _peerWorldTimeUtc = DateTime.MinValue; }
+                    Console.WriteLine($"MP-W157 mp_reload_keep_time {(on ? "on: shared-world reloads keep the save's own clock (WO-40 forward convergence off)" : "off: WO-40 reload convergence active")}");
                     break;
             }
         }

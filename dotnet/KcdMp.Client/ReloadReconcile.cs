@@ -100,6 +100,15 @@ public static class ReloadReconcile
         return nowUtc <= deadlineUtc ? ConvergeStep.Resend : ConvergeStep.Expired;
     }
 
+    /// <summary>
+    /// Impatient Fork (0.65.6.8): whether a backward clock reading after a save reload should run WO-40's
+    /// forward clock convergence. In a shared world (host or joiner), host reloads bring every player onto the
+    /// reloaded save together, so fast-forwarding back to the pre-reload clock is a bug (turns reloaded dusk saves
+    /// into dawn). Only legacy separate-worlds mode (mp_shared_world off) or mp_reload_keep_time off converges.
+    /// </summary>
+    public static bool ShouldConvergeReloadClock(bool sharedWorld, bool joinedWorld, bool keepSharedReloadTime) =>
+        !(keepSharedReloadTime && (sharedWorld || joinedWorld));
+
     // ---------------------------------------------------------------------
     // Quiet clock sync from a peer (finding 4, secondary)
     // ---------------------------------------------------------------------

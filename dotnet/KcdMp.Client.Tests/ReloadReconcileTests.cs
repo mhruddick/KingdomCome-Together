@@ -142,4 +142,24 @@ public class ReloadReconcileTests
         // whereas without the extrapolation it would have looked like a real gap
         Assert.True(QuietSyncWorthApplying(581000, 580000, T0, T0, 15.0, 900));
     }
+
+    // ---------------------------------------------------------------------
+    // Impatient Fork (0.65.6.8): shared-world reload keeps save's own clock
+    // ---------------------------------------------------------------------
+
+    [Fact]
+    public void SharedWorldReloadSkipsForwardConvergenceUnlessTwinSwitchIsOff()
+    {
+        // Shared world host or joiner with switch ON (default): never fast-forward reloaded saves
+        Assert.False(ShouldConvergeReloadClock(sharedWorld: true, joinedWorld: false, keepSharedReloadTime: true));
+        Assert.False(ShouldConvergeReloadClock(sharedWorld: false, joinedWorld: true, keepSharedReloadTime: true));
+        Assert.False(ShouldConvergeReloadClock(sharedWorld: true, joinedWorld: true, keepSharedReloadTime: true));
+
+        // Legacy separate-worlds mode (mp_shared_world off): WO-40 convergence still active
+        Assert.True(ShouldConvergeReloadClock(sharedWorld: false, joinedWorld: false, keepSharedReloadTime: true));
+
+        // Twin (mp_reload_keep_time off): old WO-40 convergence active even in shared world
+        Assert.True(ShouldConvergeReloadClock(sharedWorld: true, joinedWorld: false, keepSharedReloadTime: false));
+        Assert.True(ShouldConvergeReloadClock(sharedWorld: false, joinedWorld: true, keepSharedReloadTime: false));
+    }
 }
