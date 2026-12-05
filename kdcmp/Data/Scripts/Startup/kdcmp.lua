@@ -22287,14 +22287,16 @@ function KCD2MP_W157SetReloadKeepTime(arg)
 end
 
 -- Impatient Fork (0.65.6.8): in-game clock display (mp_clock both|inv|hud|off|12h|24h, default both).
--- Uses CryScriptSystem's verified 8-arg System.DrawText(x, y, text, size, r, g, b, alpha) in KCD2 Inventory gold.
+-- Uses CryScriptSystem's verified 8-arg System.DrawText(x, y, text, size, r, g, b, alpha) in KCD2 Inventory gold,
+-- bottom dead center (clean black strip on both world HUD and every Apse carousel page), using full output display
+-- dimensions (r_Width x r_Height) so DLSS/FSR upscaling never shifts the center.
 KCD2MP.clock = KCD2MP.clock or {
-    mode = "both",    -- "both" (default), "inv" (Inventory wooden bar only), "hud" (top-center above compass only), "off"
+    mode = "both",    -- "both" (default), "inv" (Inventory/Apse only), "hud" (world HUD only), "off"
     fmt12 = true,     -- 12-hour format ("8:27 AM" / "11:04 PM")
     size = 2.0,
     r = 0.886, g = 0.825, b = 0.512, a = 1.0,
-    invX = 0.652, invY = 0.930,   -- right wooden bar slot left of "Main level" (left slot: invX = 0.469)
-    hudX = 0.500, hudY = 0.008,   -- top dead center above the compass
+    x = 0.500,        -- horizontal center (fraction of full output display width)
+    marginY = 0.008,  -- bottom margin (fraction of full output display height, min 6 px)
 }
 
 function KCD2MP_ClockFormat(worldTimeS, fmt12)
@@ -22324,17 +22326,27 @@ function KCD2MP_DrawClock()
     if Calendar and Calendar.GetWorldTime then pcall(function() t = Calendar.GetWorldTime() end) end
     if t == nil then return false end
     local text = KCD2MP_ClockFormat(t, C.fmt12)
-    local vw, vh = 1920, 1080
+    local vw, vh = 0, 0
     if System and System.GetViewport then
         local ok, v = pcall(System.GetViewport)
         if ok and type(v) == "table" and tonumber(v.width) and tonumber(v.height) and v.width > 0 and v.height > 0 then
             vw, vh = v.width, v.height
         end
     end
+    -- Under DLSS/FSR, System.GetViewport returns internal render res while System.DrawText uses display res (r_Width x r_Height).
+    if System and System.GetCVar then
+        local okw, rw = pcall(System.GetCVar, "r_Width")
+        local okh, rh = pcall(System.GetCVar, "r_Height")
+        rw, rh = okw and tonumber(rw) or 0, okh and tonumber(rh) or 0
+        if rw > vw then vw = rw end
+        if rh > vh then vh = rh end
+    end
+    if vw <= 0 or vh <= 0 then vw, vh = 1920, 1080 end
     local sz = tonumber(C.size) or 2.0
-    local cx = showInv and (vw * (C.invX or 0.652)) or (vw * (C.hudX or 0.500))
-    local y = showInv and (vh * (C.invY or 0.930)) or math.max(6, vh * (C.hudY or 0.008))
-    local x = math.max(4, math.floor(cx - (#text * sz * 2.6)))
+    local margin = math.max(6, vh * (C.marginY or 0.008))
+    local textH = sz * 8.0
+    local y = math.max(4, math.floor(vh - margin - textH))
+    local x = math.max(4, math.floor(vw * (C.x or 0.500) - (#text * sz * 1.94)))
     pcall(function() System.DrawText(x, y, text, sz, C.r or 0.886, C.g or 0.825, C.b or 0.512, C.a or 1.0) end)
     return true
 end
@@ -31419,7 +31431,7 @@ local ok, err = pcall(function()
     System.AddCCommand("mp_trespass_desync_notice", 'KCD2MP_W157SetDesyncNotice(%line)', "Impatient Fork (0.65.6.5): (host) show a once-per-area notice when a partner's shop trespass desync is suppressed (default on): mp_trespass_desync_notice on|off")
     System.AddCCommand("mp_rabbit_guard", 'KCD2MP_W157SetRabbitGuard(%line)', "Impatient Fork (0.65.6.5): (joiner) defer re-pausing a copy while it holds an active crime-interrupt/rabbit context and tell it to forget local false crime first (default on): mp_rabbit_guard on|off")
     System.AddCCommand("mp_reload_keep_time", 'KCD2MP_W157SetReloadKeepTime(%line)', "Impatient Fork (0.65.6.8): keep a reloaded save's own in-game clock in a shared world instead of WO-40 fast-forwarding back to pre-reload time (default on): mp_reload_keep_time on|off")
-    System.AddCCommand("mp_clock", 'KCD2MP_SetClock(%line)', "Impatient Fork (0.65.6.8): in-game clock in KCD2 gold (both = Inventory wooden bar + top-center above compass, inv = Inventory only, hud = compass HUD only, off, 12h/24h; default both): mp_clock [both|inv|hud|off|12h|24h]")
+    System.AddCCommand("mp_clock", 'KCD2MP_SetClock(%line)', "Impatient Fork (0.65.6.8): bottom-center in-game clock in KCD2 gold (both = HUD + Inventory/Apse, inv = Inventory/Apse only, hud = world HUD only, off, 12h/24h; default both): mp_clock [both|inv|hud|off|12h|24h]")
     System.AddCCommand("mp_avatar_look", 'KCD2MP_W157SetAvatarLook(%line)', "WO-157: a partner's figure looks around on its own (its look IK); off = no look poses, which flooded its animation queue (default off): mp_avatar_look on|off")
     System.AddCCommand("mp_talk_free", 'KCD2MP_W157SetTalkFree(%line)', "WO-157: (joiner) talking to a host copy resets its stance and activity first (the game's reset knows no other element), so it takes the conversation and a trade (default on): mp_talk_free on|off")
     System.AddCCommand("mp_horse_fetch", 'KCD2MP_W160SetHorseFetch(%line)', "WO-160: a joiner's own horse (bought, bonded) is told to the host and comes to his avatar when he whistles (default on): mp_horse_fetch on|off")

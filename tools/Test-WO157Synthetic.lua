@@ -334,25 +334,29 @@ do
     -- K2: default mode is "both"
     check("K2: mp_clock defaults to both + 12h", KCD2MP.clock.mode == "both" and KCD2MP.clock.fmt12 == true)
 
-    -- K3: HUD draw (outside inventory) draws top-center in pixel-matched gold
+    -- K3: HUD draw (outside inventory) draws bottom dead center in pixel-matched gold (1080p)
     WORLD = 86400 * 72 + 8 * 3600 + 27 * 60
     KCD2MP.w172.screenOpen = false
     KCD2MP.cutsceneActive = false
     if KCD2MP.w154menu then KCD2MP.w154menu.clean = false end
+    local CVARS = { r_Width = 1920, r_Height = 1080 }
+    System.GetCVar = function(k) return CVARS[k] end
     DRAWN = {}
-    check("K3: mode=both outside inventory draws at top-center in gold",
+    check("K3: mode=both outside inventory draws bottom-center in gold (1080p)",
         KCD2MP_DrawClock() == true and #DRAWN == 1 and DRAWN[1].text == "8:27 AM"
-        and DRAWN[1].y < 30 and DRAWN[1].x > 850 and DRAWN[1].x < 1000
+        and DRAWN[1].y >= 1050 and DRAWN[1].y <= 1060 and DRAWN[1].x > 910 and DRAWN[1].x < 960
         and DRAWN[1].r > 0.85 and DRAWN[1].g > 0.80 and DRAWN[1].b < 0.55 and DRAWN[1].a == 1.0,
         DRAWN[1] and (DRAWN[1].text .. " @" .. DRAWN[1].x .. "," .. DRAWN[1].y) or "none")
 
-    -- K4: Inventory open draws in the wooden bar pink box (~65.2%, ~93%)
+    -- K4: Inventory/Apse open uses the exact same bottom dead center, and 4K DLSS (vp 1920x1080, r 3840x2160) centers on 4K
     KCD2MP.w172.screenOpen = true
+    CVARS = { r_Width = 3840, r_Height = 2160 }
     DRAWN = {}
-    check("K4: mode=both with inventory open draws in bottom wooden bar",
+    check("K4: mode=both with inventory open + 4K DLSS centers at 4K bottom edge",
         KCD2MP_DrawClock() == true and #DRAWN == 1 and DRAWN[1].text == "8:27 AM"
-        and DRAWN[1].y > 980 and DRAWN[1].x > 1150 and DRAWN[1].x < 1300,
+        and DRAWN[1].y >= 2120 and DRAWN[1].y <= 2135 and DRAWN[1].x > 1870 and DRAWN[1].x < 1920,
         DRAWN[1] and (DRAWN[1].text .. " @" .. DRAWN[1].x .. "," .. DRAWN[1].y) or "none")
+    CVARS = { r_Width = 1920, r_Height = 1080 }
 
     -- K5: mode=inv hides outside inventory, shows inside inventory
     KCD2MP_SetClock("inv")
